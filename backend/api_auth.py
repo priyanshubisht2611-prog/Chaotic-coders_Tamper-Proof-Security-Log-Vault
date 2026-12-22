@@ -110,6 +110,27 @@ def rotate_key(name):
     raise ValueError(f"Unknown principal '{name}'")
 
 
+REVOKED = "REVOKED"     # stored instead of a hash: no key can ever match it
+
+
+def revoke_key(name):
+    """Make a principal's current key stop working WITHOUT issuing a new one.
+
+    Used by the dual-custody "rotate_keys" action. A new key is never created
+    over HTTP: whoever received it would hold a second identity (for example an
+    approver could become another admin and then approve their own requests).
+    The owner gets a new key on the server with
+    `python backend/manage_keys.py rotate <name>`."""
+    with state_io.locked(_keys_path()):
+        principals = load_principals()
+        for p in principals:
+            if p["name"] == name:
+                p["key_sha256"] = REVOKED
+                _save(principals)
+                return
+    raise ValueError(f"Unknown principal '{name}'")
+
+
 def authenticate(presented_key):
     """Return {"name", "role"} for a valid key, else None."""
     if not presented_key:

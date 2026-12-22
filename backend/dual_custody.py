@@ -29,11 +29,6 @@ import state_io
 
 PENDING, APPROVED, REJECTED, EXPIRED = "PENDING", "APPROVED", "REJECTED", "EXPIRED"
 
-# Fields of a handler result that are shown once in the HTTP response but are
-# never stored in the approvals file or the audit trail (e.g. a new API key).
-SECRET_RESULT_FIELDS = {"new_key"}
-
-
 class CustodyError(Exception):
     """A request that cannot be honoured. status_code is the HTTP status to return."""
 
@@ -68,9 +63,14 @@ def _purge_archive(details):
 
 
 def _rotate_keys(details):
-    """Give principal `name` a new API key; the old key stops working."""
+    """Revoke principal `name`'s key (e.g. it leaked). The new key is NOT made
+    here: it would end up in the approver's HTTP response, giving the approver
+    a second identity and breaking the two-person rule. The key owner issues
+    the new key on the server console with manage_keys.py instead."""
     name = details.get("name")
-    return {"name": name, "rotated": True, "new_key": api_auth.rotate_key(name)}
+    api_auth.revoke_key(name)
+    return {"name": name, "revoked": True,
+            "next_step": f"On the server run: python backend/manage_keys.py rotate {name}"}
 
 
 def _check_rotate_keys(details):
@@ -128,12 +128,6 @@ def _public(record):
     keys = ("approval_id", "action", "details", "requested_by", "requested_at",
             "expires_at", "status", "decided_by", "decided_at")
     return {k: record.get(k) for k in keys}
-
-
-def _redact(result):
-    if not isinstance(result, dict):
-        return result
-    return {k: v for k, v in result.items() if k not in SECRET_RESULT_FIELDS}
 
 
 def _audit(principal, action, details, source_ip):
@@ -241,10 +235,9 @@ def approve(approval_id, principal, source_ip=None):
     except Exception as e:      # report the failure instead of hiding it
         result = {"error": f"{type(e).__name__}: {e}"}
         audit_action = "ACTION_FAILED"
-    stored = _redact(result)
-    _store_result(record, stored)
+    _store_result(record, result)
     _audit(principal, audit_action,
-           {"approval_id": approval_id, "action": record["action"], "result": stored}, source_ip)
+           {"approval_id": approval_id, "action": record["action"], "result": result}, source_ip)
     return _public(record), result
 
 

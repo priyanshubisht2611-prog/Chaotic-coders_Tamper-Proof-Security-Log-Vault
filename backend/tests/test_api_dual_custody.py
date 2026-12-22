@@ -146,15 +146,47 @@ def test_handler_failure_is_reported_not_hidden(client, keys, monkeypatch):
     assert _audit_actions()[-1] == "ACTION_FAILED"
 
 
-def test_rotate_keys_returns_new_key_once_but_never_stores_it(client, keys):
-    approval = _request(client, keys["admin"], "rotate_keys", {"name": "otto"}).get_json()["approval"]
-    resp = client.post("/api/actions/approve", headers=auth(keys["admin2"]),
-                       json={"approval_id": approval["approval_id"]})
-    new_key = resp.get_json()["result"]["new_key"]
-    assert api_auth.authenticate(new_key)["name"] == "otto"
-    assert api_auth.authenticate(keys["operator"]) is None
-    for path in (config.PENDING_FILE, config.AUDIT_FILE):
-        assert new_key not in open(path, encoding="utf-8").read()
+def _approve(client, key, approval_id):
+    return client.post("/api/actions/approve", headers=auth(key), json={"approval_id": approval_id})
+
+
+def test_rotate_keys_revokes_but_never_hands_a_key_to_the_approver(client, keys):
+    """Review finding: the approver used to receive the rotated principal's new
+    key, i.e. a second admin identity. Now no key leaves the server over HTTP."""
+    approval = _request(client, keys["operator"], "rotate_keys", {"name": "alice"}).get_json()["approval"]
+    resp = _approve(client, keys["admin2"], approval["approval_id"])
+    assert resp.status_code == 200
+    result = resp.get_json()["result"]
+    assert result["revoked"] is True and result["name"] == "alice"
+    assert "manage_keys.py rotate alice" in result["next_step"]
+    assert not any(isinstance(v, str) and v.startswith(api_auth.KEY_PREFIX) for v in result.values())
+    # alice's old key is dead and nobody else holds a working key for alice
+    assert client.get("/api/session", headers=auth(keys["admin"])).status_code == 401
+    assert [p["key_sha256"] for p in api_auth.load_principals() if p["name"] == "alice"] == [api_auth.REVOKED]
+
+
+def test_approver_cannot_complete_dual_custody_alone_after_rotation(client, keys, reset_calls):
+    """The attack from the review: rotate another admin, then use their key to
+    request an action and approve it yourself. bob must have no second key."""
+    approval = _request(client, keys["operator"], "rotate_keys", {"name": "alice"}).get_json()["approval"]
+    body = _approve(client, keys["admin2"], approval["approval_id"]).get_json()
+    for value in body["result"].values():
+        if isinstance(value, str):
+            assert client.get("/api/session", headers=auth(value)).status_code == 401
+    req = _request(client, keys["admin2"]).get_json()["approval"]
+    assert _approve(client, keys["admin2"], req["approval_id"]).status_code == 409
+    assert reset_calls == []
+
+
+def test_owner_gets_new_key_only_from_the_cli(client, keys, capsys):
+    import manage_keys
+    api_auth.revoke_key("otto")
+    assert manage_keys.main(["list"]) == 0
+    assert "(revoked)" in capsys.readouterr().out
+    assert manage_keys.main(["rotate", "otto"]) == 0
+    new_key = capsys.readouterr().out.strip().splitlines()[-1]
+    assert client.get("/api/session", headers=auth(new_key)).get_json()["principal"] == "otto"
+    assert manage_keys.main(["rotate", "ghost"]) == 1
 
 
 def test_rotate_keys_unknown_principal_fails_at_request(client, keys):

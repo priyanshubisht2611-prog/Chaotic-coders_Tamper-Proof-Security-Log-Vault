@@ -3,12 +3,15 @@ Manage the API keys of the Sentinel Vault backend.
 
     python backend/manage_keys.py add <name> <role>    # role: viewer | operator | admin
     python backend/manage_keys.py list
+    python backend/manage_keys.py rotate <name>         # new key, same name and role
     python backend/manage_keys.py remove <name>
 
 `add` prints the new key exactly once. Only its SHA-256 hash is saved (in
 SENTINEL_API_KEYS_FILE, default data/api_keys.json), so copy the key into the
 frontend login box or your password manager straight away. If it is lost,
-remove the principal and add it again.
+run `rotate <name>`. A key revoked through the dashboard's dual-custody
+"rotate_keys" action is replaced the same way; new keys are only ever printed
+here, on the server console, never sent over HTTP.
 
 Dual custody needs two different admins, e.g.:
     python backend/manage_keys.py add alice admin
@@ -47,7 +50,16 @@ def cmd_list(_args):
         return 0
     print(f"{'NAME':<24} {'ROLE':<9} KEY HASH (prefix)")
     for p in principals:
-        print(f"{p['name']:<24} {p['role']:<9} {p['key_sha256'][:12]}...")
+        shown = "(revoked)" if p["key_sha256"] == api_auth.REVOKED else p["key_sha256"][:12] + "..."
+        print(f"{p['name']:<24} {p['role']:<9} {shown}")
+    return 0
+
+
+def cmd_rotate(args):
+    key = api_auth.rotate_key(args.name)
+    print(f"New key for '{args.name}'; the old key no longer works.")
+    print("API key (shown only once, store it now):")
+    print(key)
     return 0
 
 
@@ -71,6 +83,10 @@ def main(argv=None):
 
     p_list = sub.add_parser("list", help="list principals (never shows keys)")
     p_list.set_defaults(func=cmd_list)
+
+    p_rot = sub.add_parser("rotate", help="replace a principal's key and print the new key once")
+    p_rot.add_argument("name")
+    p_rot.set_defaults(func=cmd_rotate)
 
     p_rm = sub.add_parser("remove", help="delete a principal and revoke its key")
     p_rm.add_argument("name")
