@@ -163,11 +163,66 @@ def test_offline_edit_is_tampered(vault):
     assert vault.statuses() == [(0, "PENDING_ANCHOR"), (1, "TAMPERED"), (2, "PENDING_ANCHOR")]
 
 
+def remove_log_lines(v, start, count):
+    with open(v.config.LOG_FILE, "rb") as f:
+        lines = f.read().split(b"\n")
+    del lines[start: start + count]
+    with open(v.config.LOG_FILE, "wb") as f:
+        f.write(b"\n".join(lines))
+
+
 def test_offline_removed_middle_record_breaks_the_link(vault):
+    """Record AND its lines removed, so window 2's own hash still matches its
+    seal: only the previous_hash link can catch it (review finding: the old
+    test passed through an ordinary hash mismatch instead)."""
     three_windows(vault)
     chain = read_chain(vault)
     write_chain(vault, [chain[0], chain[2]])
-    assert dict(vault.statuses())[2] == "TAMPERED"
+    remove_log_lines(vault, 4, 4)
+    windows = {w["window_id"]: w for w in vault.verification_core.get_report()["windows"]}
+    assert windows[0]["status"] == "PENDING_ANCHOR"
+    assert windows[2]["status"] == "TAMPERED"
+    assert windows[2]["recomputed_hash"] == windows[2]["sealed_hash"]
+    assert "previous_hash" in windows[2]["reason"]
+
+
+def test_offline_removed_oldest_record_and_lines_is_tampered(vault):
+    """Review finding: deleting the OLDEST record with its lines left no trace offline."""
+    three_windows(vault)
+    write_chain(vault, read_chain(vault)[1:])
+    remove_log_lines(vault, 0, 4)
+    windows = vault.verification_core.get_report()["windows"]
+    assert [(w["window_id"], w["status"]) for w in windows] == [(1, "TAMPERED"), (2, "PENDING_ANCHOR")]
+    assert "genesis" in windows[0]["reason"]
+
+
+def test_offline_oldest_record_removed_and_chain_rebuilt_is_tampered(vault):
+    """The attacker also re-links window 1 to genesis: the id check still catches it."""
+    three_windows(vault)
+    write_chain(vault, read_chain(vault)[1:])
+    remove_log_lines(vault, 0, 4)
+    rehash_local_chain(vault)
+    windows = vault.verification_core.get_report()["windows"]
+    assert windows[0]["status"] == "TAMPERED"
+    assert "should have id 0" in windows[0]["reason"]
+
+
+def test_offline_id_gap_is_tampered(vault):
+    three_windows(vault)
+    chain = read_chain(vault)
+    write_chain(vault, [chain[0], chain[2]])
+    remove_log_lines(vault, 4, 4)
+    rehash_local_chain(vault)                      # links repaired, but id 1 is skipped
+    windows = {w["window_id"]: w for w in vault.verification_core.get_report()["windows"]}
+    assert windows[2]["status"] == "TAMPERED"
+    assert "jumps from 0 to 2" in windows[2]["reason"]
+
+
+def test_legacy_first_window_with_empty_previous_hash_is_accepted(vault):
+    vault.add_lines("legacy line")
+    write_chain(vault, [{"window_id": 0, "num_lines": 1, "previous_hash": "",
+                         "window_hash": vault_hash.window_hash("", ["legacy line"], version=1)}])
+    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
 
 
 def test_empty_vault_report(vault):
@@ -186,12 +241,41 @@ def test_corrupt_chain_file_gives_reason_not_exception(vault):
     assert "hash_chain.json" in report["chain"]["reason"]
 
 
-def test_malformed_chain_entries_give_reason_not_exception(vault):
+def test_malformed_chain_entries_are_tampered_not_exception(vault):
+    """Each malformed record becomes its own TAMPERED row (it used to empty the
+    whole report, which hid every other window)."""
     three_windows(vault)
     write_chain(vault, [{"num_lines": 4}, "garbage"])
     report = vault.verification_core.get_report()
-    assert report["windows"] == []
-    assert "malformed" in report["chain"]["reason"]
+    assert [(w["window_id"], w["status"]) for w in report["windows"]] == [(0, "TAMPERED"), (1, "TAMPERED")]
+    assert "no integer window_id" in report["windows"][0]["reason"]
+    assert "not a JSON object" in report["windows"][1]["reason"]
+
+
+def test_one_bad_entry_does_not_hide_the_others(vault):
+    """Review finding: hash_version 3 on one record turned tampered=1 into total=0."""
+    three_windows(vault)
+    vault.live_demo.tamper_window(1)
+    chain = read_chain(vault)
+    chain[2]["hash_version"] = 3
+    write_chain(vault, chain)
+    report = vault.verification_core.get_report()
+    assert [(w["window_id"], w["status"]) for w in report["windows"]] == [
+        (0, "PENDING_ANCHOR"), (1, "TAMPERED"), (2, "TAMPERED")]
+    assert "Unknown window hash version: 3" in report["windows"][2]["reason"]
+    assert report["summary"]["total"] == 3 and report["summary"]["tampered"] == 2
+
+
+def test_bad_entry_with_chain_is_one_tampered_row(vault):
+    three_windows(vault)
+    vault.use_chain().anchor_pending(read_chain(vault))
+    chain = read_chain(vault)
+    chain[1]["num_lines"] = "four"
+    write_chain(vault, chain)
+    windows = vault.verification_core.get_report()["windows"]
+    assert [w["window_id"] for w in windows] == [0, 1, 2]          # no duplicate MISSING row
+    assert windows[1]["status"] == "TAMPERED" and windows[1]["anchored"] is True
+    assert "num_lines" in windows[1]["reason"]
 
 
 def test_corrupt_chain_with_chain_online_reports_anchored_windows_missing(vault):

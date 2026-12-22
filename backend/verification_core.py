@@ -13,14 +13,21 @@ How a window is judged (see the status table in docs/API.md):
    - not anchored yet, matches its local seal    -> PENDING_ANCHOR
 3. Without a chain, windows are compared to their local seals only. A match
    is PENDING_ANCHOR, never INTACT, so nobody is told a window is protected
-   by the blockchain when it is not.
+   by the blockchain when it is not. The chain structure is checked too: the
+   first window must start from the genesis hash at the expected id, and each
+   record must link to the one before it.
+4. A malformed record is TAMPERED on its own; the other windows are still judged.
+5. Anchored windows of an archived run (archive_and_reset) are re-verified
+   against their archive folder instead of being reported MISSING.
 
 get_report() is deliberately fast: it never calls the LLM explainer.
 """
+import os
 from datetime import datetime, timezone
 
 import chain_client
 import config
+import hash_windows
 import state_io
 import vault_hash
 
@@ -46,25 +53,33 @@ def recompute_hash(lines, previous_hash_hex, version=1):
     return vault_hash.window_hash(previous_hash_hex, lines, version=version)
 
 
-def _read_log_lines():
+def _read_log_lines(path=None):
     """All lines currently in logs.txt ([] if the file does not exist)."""
     try:
-        with open(LOG_FILE, "rb") as f:
+        with open(path or LOG_FILE, "rb") as f:
             return vault_hash.split_log_lines(f.read())
     except FileNotFoundError:
         return []
 
 
-def _row(entry, status, reason, recomputed=None, anchored_hash=None, batch_id=None):
+def _safe_version(entry):
+    """hash_version of an entry, or None if the entry is not a valid record."""
+    try:
+        return vault_hash.entry_version(entry)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _row(entry, status, reason, recomputed=None, anchored_hash=None, batch_id=None, window_id=None):
     """One window in the exact shape of docs/API.md."""
-    entry = entry or {}
+    entry = entry if isinstance(entry, dict) else {}
     return {
-        "window_id": entry.get("window_id"),
+        "window_id": entry.get("window_id") if window_id is None else window_id,
         "status": status,
         "reason": reason,
         "timestamp": entry.get("timestamp"),
         "num_lines": entry.get("num_lines"),
-        "hash_version": vault_hash.entry_version(entry) if entry else None,
+        "hash_version": _safe_version(entry) if entry else None,
         "sealed_hash": entry.get("window_hash"),
         "recomputed_hash": recomputed,
         "anchored_hash": anchored_hash,
@@ -73,54 +88,119 @@ def _row(entry, status, reason, recomputed=None, anchored_hash=None, batch_id=No
     }
 
 
-def _recompute_local(chain, all_lines):
-    """For each local entry: (entry, recomputed hash or None if its lines are
-    all gone, problem text or None). Lines are taken positionally."""
+class LocalWindow:
+    """One record of hash_chain.json, recomputed from the current logs.
+
+    window_id   its id (for a malformed record: the id it should have had)
+    recomputed  hash of its current log lines, or None if they are all gone
+    problem     some of its log lines are gone (text) or None
+    broken      the record does not fit the chain (wrong previous_hash, id gap,
+                first window not starting from genesis) or None
+    error       the record itself is malformed (cannot be judged) or None
+    """
+
+    def __init__(self, entry, window_id):
+        self.entry = entry
+        self.window_id = window_id
+        self.recomputed = None
+        self.problem = None
+        self.broken = None
+        self.error = None
+
+
+def _recompute_local(chain, all_lines, first_id=0):
+    """Recompute every record of `chain` from `all_lines` (windows occupy
+    consecutive lines, in chain order). Never raises: a malformed record is
+    reported on that record only, so one bad entry cannot hide the others.
+
+    first_id: the id the first window must have (0, or the id after the last
+    archived run). Together with the genesis check this catches removal of the
+    OLDEST records, which the previous_hash link alone cannot see."""
     out = []
     position = 0
-    previous_entry = None
+    previous = None             # the LocalWindow before this one
+    expected_id = first_id
     for i, entry in enumerate(chain):
-        if not isinstance(entry, dict) or not isinstance(entry.get("window_id"), int):
-            raise ValueError(f"entry #{i} has no integer window_id")
-        n = int(entry.get("num_lines", 0))
+        raw_id = entry.get("window_id") if isinstance(entry, dict) else None
+        valid_id = isinstance(raw_id, int) and not isinstance(raw_id, bool)
+        w = LocalWindow(entry, raw_id if valid_id else expected_id)
+        out.append(w)
+        expected_id = w.window_id + 1
+        before, previous = previous, w
+        if not isinstance(entry, dict):
+            w.error = f"record #{i} of hash_chain.json is not a JSON object"
+            continue
+        if not valid_id:
+            w.error = f"record #{i} of hash_chain.json has no integer window_id"
+            continue
+        try:
+            n = int(entry.get("num_lines", 0))
+            if n < 0:
+                raise ValueError("negative")
+        except (TypeError, ValueError):
+            w.error = f"num_lines is not a valid count: {entry.get('num_lines')!r}"
+            continue
+
         window_lines = all_lines[position: position + n]
         position += n
-        problem = None
-        if n > 0 and not window_lines:
-            recomputed = None
-            problem = "its log lines are gone from logs.txt"
-        else:
-            recomputed = vault_hash.window_hash(
-                entry.get("previous_hash"), window_lines, version=vault_hash.entry_version(entry))
-            if len(window_lines) < n:
-                problem = f"only {len(window_lines)} of its {n} log lines are left in logs.txt"
-        # Offline, the chain link is our only way to notice a removed or
-        # rewritten record in the middle of hash_chain.json.
-        link_broken = (previous_entry is not None
-                       and entry.get("previous_hash") != previous_entry.get("window_hash"))
-        out.append((entry, recomputed, problem, link_broken))
-        previous_entry = entry
+        try:
+            if n > 0 and not window_lines:
+                w.problem = "its log lines are gone from logs.txt"
+            else:
+                w.recomputed = vault_hash.window_hash(
+                    entry.get("previous_hash"), window_lines, version=vault_hash.entry_version(entry))
+                if len(window_lines) < n:
+                    w.problem = f"only {len(window_lines)} of its {n} log lines are left in logs.txt"
+        except (TypeError, ValueError) as e:      # e.g. hash_version 3, or a non-text hash
+            w.error = f"cannot recompute this record ({e})"
+            w.recomputed = None
+            continue
+
+        # Offline, the chain structure is our only way to notice removed or
+        # rewritten records. Every record must link to the one before it, and
+        # the first one must start the chain.
+        if before is None:
+            if entry.get("previous_hash") not in (vault_hash.GENESIS_HASH, "", None):
+                w.broken = ("the first window does not start from the genesis hash "
+                            "(older window records were removed)")
+            elif w.window_id != first_id:
+                w.broken = (f"the first window should have id {first_id}, not {w.window_id} "
+                            "(older records were removed, or ids were renumbered)")
+        elif not isinstance(before.entry, dict):
+            pass                # the record before is malformed and already reported
+        elif entry.get("previous_hash") != before.entry.get("window_hash"):
+            w.broken = ("previous_hash does not match the previous window's seal "
+                        "(a window record was removed or rewritten)")
+        elif w.window_id != before.window_id + 1:
+            w.broken = f"window id jumps from {before.window_id} to {w.window_id} (a record was removed)"
     return out
 
 
-def _judge_locally(entry, recomputed, problem, link_broken, why_not_anchored):
+def _judge_malformed(w, anchored_hash=None, batch_id=None):
+    return _row(w.entry, TAMPERED, f"Malformed window record: {w.error}",
+                None, anchored_hash, batch_id, window_id=w.window_id)
+
+
+def _judge_locally(w, why_not_anchored):
     """Status of a window that has no on-chain anchor to compare against."""
+    entry, recomputed = w.entry, w.recomputed
     sealed = entry.get("window_hash")
-    if problem:
-        return _row(entry, TAMPERED, f"Window changed: {problem}", recomputed)
+    if w.problem:
+        return _row(entry, TAMPERED, f"Window changed: {w.problem}", recomputed)
     if recomputed != sealed:
         return _row(entry, TAMPERED,
                     "Log lines changed since the window was sealed (recomputed hash differs from the local seal)",
                     recomputed)
-    if link_broken:
-        return _row(entry, TAMPERED,
-                    "previous_hash does not match the previous window's seal "
-                    "(a window record was removed or rewritten)", recomputed)
+    if w.broken:
+        return _row(entry, TAMPERED, f"Chain broken: {w.broken}", recomputed)
     return _row(entry, PENDING_ANCHOR, f"Matches its local seal; {why_not_anchored}", recomputed)
 
 
-def _judge_against_anchor(entry, recomputed, problem, anchored_hash, batch_id):
+def _judge_against_anchor(w, anchored_hash, batch_id):
     """Status of a local window that IS anchored on-chain."""
+    if w.error:
+        return _judge_malformed(w, anchored_hash, batch_id)
+    entry, recomputed, problem = w.entry, w.recomputed, w.problem
     sealed = entry.get("window_hash")
     if recomputed is None:
         return _row(entry, MISSING, f"Anchored on-chain, but {problem}", None, anchored_hash, batch_id)
@@ -159,30 +239,87 @@ def _summary(windows):
     return counts
 
 
+def _archived_rows(runs, archived_ids, checks):
+    """Judge anchored windows that belong to an ARCHIVED run (archive_and_reset).
+
+    Their anchors stay on-chain forever, so instead of calling them MISSING we
+    re-verify them against the evidence in their archive folder. An archived
+    window is left out of the report when it still matches its anchor, or when
+    it is in the same state it was archived in ("known_problems": e.g. the
+    window attacked in a demo before the reset). Anything that changed after
+    the reset is reported, so the archive cannot be tampered with unseen."""
+    known = {}
+    for run in runs:
+        known.update(run.get("known_problems") or {})
+    rows = []
+    for run in runs:
+        ids = [wid for wid in archived_ids
+               if int(run["first_window_id"]) <= wid < int(run["next_window_id"])]
+        if not ids:
+            continue
+        folder = os.path.join(config.DATA_DIR, run["archived_to"])
+        try:
+            chain = state_io.read_json(os.path.join(folder, "hash_chain.json"), default=[])
+            if not isinstance(chain, list):
+                raise ValueError("hash_chain.json is not a list")
+            lines = _read_log_lines(os.path.join(folder, "logs.txt"))
+        except (OSError, ValueError) as e:
+            chain, lines = [], []
+            unreadable = str(e)
+        else:
+            unreadable = None
+        by_id = {w.window_id: w for w in _recompute_local(chain, lines, int(run["first_window_id"]))}
+        label = f"Archived in {run['archived_to']}"
+        for wid in ids:
+            result = checks[wid]
+            anchored_hash = _anchor_of(result, None)
+            w = by_id.get(wid)
+            if w is None:
+                why = f"the archive is unreadable: {unreadable}" if unreadable else "its record is not in the archive"
+                row = _row(None, MISSING, f"{label}: anchored on-chain, but {why}",
+                           None, anchored_hash, result.get("batch_id"), window_id=wid)
+            else:
+                row = _judge_against_anchor(w, anchored_hash, result.get("batch_id"))
+                row["reason"] = f"{label}: {row['reason']}"
+            if row["status"] != INTACT and row["status"] != known.get(str(wid)):
+                rows.append(row)
+    return rows
+
+
 def get_report():
     """The /api/status body from docs/API.md (without "success"). Never raises:
     an unreadable state file or chain error is explained in chain.reason."""
     chain_info = {"connected": False, "chain_id": None, "address": None, "reason": None}
     problems = []
 
+    # Read the chain, the logs and the archived-run list under the chain lock,
+    # so a concurrent archive_and_reset() or seal is never seen half done
+    # (e.g. the old chain together with the new, empty logs.txt).
+    chain, all_lines, runs = [], [], []
     try:
-        chain = state_io.read_json(CHAIN_FILE, default=[])
-        if not isinstance(chain, list):
-            raise ValueError(f"{CHAIN_FILE} does not contain a list of windows")
-    except (ValueError, OSError) as e:
-        chain = []
-        problems.append(f"{LOCAL_VAULT_ERROR} hash_chain.json is unreadable: {e}")
-    try:
-        all_lines = _read_log_lines()
-    except OSError as e:
-        all_lines = []
-        problems.append(f"{LOCAL_VAULT_ERROR} logs.txt is unreadable: {e}")
+        with state_io.locked(CHAIN_FILE):
+            try:
+                chain = state_io.read_json(CHAIN_FILE, default=[])
+                if not isinstance(chain, list):
+                    raise ValueError(f"{CHAIN_FILE} does not contain a list of windows")
+            except (ValueError, OSError) as e:
+                chain = []
+                problems.append(f"{LOCAL_VAULT_ERROR} hash_chain.json is unreadable: {e}")
+            try:
+                all_lines = _read_log_lines()
+            except OSError as e:
+                problems.append(f"{LOCAL_VAULT_ERROR} logs.txt is unreadable: {e}")
+            try:
+                runs = hash_windows.load_archived_runs()
+                first_id = hash_windows.first_window_id(runs)
+            except (ValueError, OSError, KeyError, TypeError) as e:
+                runs, first_id = [], 0
+                problems.append(f"{LOCAL_VAULT_ERROR} archived_runs.json is unreadable: {e}")
+    except (TimeoutError, OSError) as e:
+        first_id = 0
+        problems.append(f"{LOCAL_VAULT_ERROR} the vault is locked by another process: {e}")
 
-    try:
-        local = _recompute_local(chain, all_lines)
-    except (TypeError, ValueError) as e:     # malformed entries
-        local = []
-        problems.append(f"{LOCAL_VAULT_ERROR} hash_chain.json is malformed: {e!r}")
+    local = _recompute_local(chain, all_lines, first_id)
 
     try:
         client, reason = chain_client.get_client()
@@ -191,10 +328,10 @@ def get_report():
     checks = None
     if client is not None:
         try:
-            # A window whose lines are gone has no hash to send; the chain
-            # then reports it as MISSING_LOCALLY.
+            # A window whose lines are gone (or a malformed record) has no hash
+            # to send; the chain then reports it as MISSING_LOCALLY.
             checks = client.check_windows(
-                {e["window_id"]: r for e, r, _, _ in local if r is not None})
+                {w.window_id: w.recomputed for w in local if w.recomputed is not None})
             checks = {int(k): v for k, v in checks.items()}
             chain_info.update(connected=True, chain_id=client.chain_id, address=client.address)
         except Exception as e:  # ChainError or a transport error: fall back to local seals
@@ -203,31 +340,36 @@ def get_report():
 
     windows = []
     seen = set()
-    for entry, recomputed, problem, link_broken in local:
-        wid = entry["window_id"]
-        seen.add(wid)
-        result = (checks or {}).get(wid)
-        if checks is None:
-            windows.append(_judge_locally(entry, recomputed, problem, link_broken,
-                                          f"not verified on-chain (chain offline: {reason})"))
-        elif result is None or result.get("state") == chain_client.NOT_ON_CHAIN:
-            windows.append(_judge_locally(entry, recomputed, problem, link_broken,
-                                          "not anchored on-chain yet"))
+    for w in local:
+        seen.add(w.window_id)
+        result = (checks or {}).get(w.window_id)
+        not_anchored = result is None or result.get("state") == chain_client.NOT_ON_CHAIN
+        if w.error:
+            windows.append(_judge_malformed(
+                w, None if not_anchored else _anchor_of(result, None),
+                None if not_anchored else result.get("batch_id")))
+        elif checks is None:
+            windows.append(_judge_locally(w, f"not verified on-chain (chain offline: {reason})"))
+        elif not_anchored:
+            windows.append(_judge_locally(w, "not anchored on-chain yet"))
         else:
-            windows.append(_judge_against_anchor(entry, recomputed, problem,
-                                                 _anchor_of(result, recomputed), result.get("batch_id")))
+            windows.append(_judge_against_anchor(w, _anchor_of(result, w.recomputed), result.get("batch_id")))
 
-    # Anchored windows with no local record at all: evidence was deleted.
-    for wid, result in sorted((checks or {}).items()):
-        if wid in seen or result.get("state") == chain_client.NOT_ON_CHAIN:
+    # Anchored windows with no local record: archived by a reset, or deleted.
+    orphans = [wid for wid, result in sorted((checks or {}).items())
+               if wid not in seen and result.get("state") != chain_client.NOT_ON_CHAIN]
+    archived = [wid for wid in orphans
+                if any(int(r["first_window_id"]) <= wid < int(r["next_window_id"]) for r in runs)]
+    windows.extend(_archived_rows(runs, archived, checks or {}))
+    for wid in orphans:
+        if wid in archived:
             continue
-        row = _row(None, MISSING,
-                   "Anchored on-chain, but its local record is gone from hash_chain.json",
-                   None, _anchor_of(result, None), result.get("batch_id"))
-        row["window_id"] = wid
-        windows.append(row)
+        result = checks[wid]
+        windows.append(_row(None, MISSING,
+                            "Anchored on-chain, but its local record is gone from hash_chain.json",
+                            None, _anchor_of(result, None), result.get("batch_id"), window_id=wid))
 
-    windows.sort(key=lambda w: w["window_id"])
+    windows.sort(key=lambda row: row["window_id"])
     if checks is None:
         problems.insert(0, reason)
     chain_info["reason"] = "; ".join(p for p in problems if p) or None

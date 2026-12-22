@@ -13,6 +13,14 @@ Design notes (why it works this way):
   logs.txt. hash_state.json is only a cache; if it disagrees with the chain
   (e.g. after a reset) it is repaired instead of trusted, so new logs are
   never skipped and window ids never jump.
+- Window ids are never reused, not even after archive_and_reset(): the
+  on-chain anchors of the archived windows stay on the blockchain forever, so
+  a new window 0 would collide with the old anchor 0. archived_runs.json
+  records which id range each archived run used; a fresh vault continues after
+  the highest of them.
+- Each entry stores window_start (the previous seal) and window_end (this
+  seal), so it says exactly which period its lines were appended in. The loop
+  seals on wall-clock boundaries (e.g. on the hour for 3600 s windows).
 - Only complete lines (ending in a newline) are sealed. A line that is still
   being written stays in logs.txt until it is finished.
 - The whole read-chain / write-chain / write-state step runs under the chain
@@ -21,6 +29,8 @@ Design notes (why it works this way):
 
 Run:  python backend/hash_windows.py            (loop forever)
       python backend/hash_windows.py --once     (seal what is there, then exit)
+The window length is SENTINEL_WINDOW_SECONDS (config.WINDOW_SECONDS) only, so the
+sealer and /api/status (window_seconds) always agree.
 """
 import argparse
 import os
@@ -37,6 +47,8 @@ LOG_FILE = config.LOG_FILE
 CHAIN_FILE = config.CHAIN_FILE
 STATE_FILE = config.STATE_FILE
 WINDOW_SECONDS = config.WINDOW_SECONDS
+# Not archived by archive_and_reset(): it is what keeps window ids unique across resets.
+ARCHIVED_RUNS_FILE = config.data_path("archived_runs.json")
 
 EMPTY_STATE = {"last_position": 0, "next_window_id": 0}
 
@@ -44,6 +56,26 @@ EMPTY_STATE = {"last_position": 0, "next_window_id": 0}
 def utc_now_iso():
     """Current time as ISO-8601 UTC, e.g. 2026-12-22T09:00:00Z."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_archived_runs():
+    """[{"first_window_id", "next_window_id", "archived_to", "archived_at"}, ...]:
+    the window id range [first, next) used by each archived vault run, and the
+    archive folder (relative to DATA_DIR) that holds its evidence."""
+    runs = state_io.read_json(ARCHIVED_RUNS_FILE, default=[])
+    ok = isinstance(runs, list) and all(
+        isinstance(r, dict) and isinstance(r.get("first_window_id"), int)
+        and isinstance(r.get("next_window_id"), int) and isinstance(r.get("archived_to"), str)
+        for r in runs)
+    if not ok:
+        raise ValueError(f"{ARCHIVED_RUNS_FILE} is not a valid list of archived runs")
+    return runs
+
+
+def first_window_id(runs=None):
+    """Id of the first window of the CURRENT run: right after every archived run."""
+    runs = load_archived_runs() if runs is None else runs
+    return max([r["next_window_id"] for r in runs] + [0])
 
 
 def load_chain():
@@ -122,7 +154,7 @@ def reconcile_state(chain, state):
     sealed_lines = sum(int(e.get("num_lines", 0)) for e in chain)
     expected = {
         "last_position": _offset_after_lines(sealed_lines),
-        "next_window_id": (chain[-1]["window_id"] + 1) if chain else 0,
+        "next_window_id": (chain[-1]["window_id"] + 1) if chain else first_window_id(),
     }
     if state != expected:
         print(f"[hash_windows] hash_state.json was out of sync ({state}); "
@@ -144,11 +176,16 @@ def seal_once():
 
         window_id = state["next_window_id"]
         previous_hash = get_last_hash(chain)
+        now = utc_now_iso()
         entry = {
             "window_id": window_id,
-            "timestamp": utc_now_iso(),
+            "timestamp": now,
+            # The lines were appended after the previous seal and before this one.
+            "window_start": (chain[-1].get("window_end") or chain[-1].get("timestamp")) if chain else None,
+            "window_end": now,
             "num_lines": len(lines),
-            "lines": [vault_hash.canonical_line(l) for l in lines],
+            # A readable copy for humans; verification always re-reads logs.txt.
+            "lines": [vault_hash.display_line(vault_hash.canonical_line(l)) for l in lines],
             "previous_hash": previous_hash,
             "window_hash": vault_hash.window_hash(previous_hash, lines, version=vault_hash.HASH_VERSION),
             "hash_version": vault_hash.HASH_VERSION,
@@ -175,10 +212,17 @@ def anchor_new_windows():
     return f"anchored windows {anchored} in batch {result.get('batch_id')}"
 
 
+def seconds_until_next_boundary(now, window_seconds):
+    """Seconds from unix time `now` to the next multiple of window_seconds, so
+    windows end on the wall clock (e.g. 10:00, 11:00) instead of drifting."""
+    remaining = window_seconds - (now % window_seconds)
+    return remaining if remaining > 0 else window_seconds
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Seal logs.txt into hash-chained windows.")
-    parser.add_argument("--window-seconds", type=int, default=WINDOW_SECONDS,
-                        help="seconds per window (default: SENTINEL_WINDOW_SECONDS or 3600)")
+    parser = argparse.ArgumentParser(
+        description="Seal logs.txt into hash-chained windows. "
+                    "Window length: SENTINEL_WINDOW_SECONDS (default 3600).")
     parser.add_argument("--once", action="store_true", help="seal what is available now and exit")
     parser.add_argument("--no-anchor", action="store_true", help="do not anchor on the blockchain")
     args = parser.parse_args(argv)
@@ -197,10 +241,11 @@ def main(argv=None):
     if args.once:
         one_round()
         return 0
-    print(f"Hashing started. Window size = {args.window_seconds} seconds. Press Ctrl+C to stop.")
+    print(f"Hashing started. Window size = {WINDOW_SECONDS} seconds "
+          "(set SENTINEL_WINDOW_SECONDS to change). Press Ctrl+C to stop.")
     try:
         while True:
-            time.sleep(args.window_seconds)
+            time.sleep(seconds_until_next_boundary(time.time(), WINDOW_SECONDS))
             one_round()
     except KeyboardInterrupt:
         print("Stopped.")
