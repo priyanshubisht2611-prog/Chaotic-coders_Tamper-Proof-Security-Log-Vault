@@ -281,18 +281,18 @@ Python 3.12 and Node 24 (it has not run on GitHub yet).
 ```bash
 # backend (from the repo root; use backend/.venv/bin/python on macOS/Linux)
 backend/.venv/Scripts/python.exe -m pytest backend/tests -q
-#   315 passed, 12 skipped  (the 12 need a running Hardhat node)
+#   318 passed, 14 skipped  (the 14 need a running Hardhat node)
 
 # chain and integration tests against a node: start `cd blockchain && npx hardhat node` first
 backend/.venv/Scripts/python.exe -m pytest backend/tests -q -k "integration or chain"
-#   138 passed
+#   137 passed
 
 # contracts
 cd blockchain && npx hardhat test          # 14 passing (includes Merkle vectors shared with the Python tests)
 
 # frontend
 cd frontend && npm run build && npm run lint && npx vitest run
-#   build ok (one chunk-size warning), lint clean, 23 files / 134 tests passed
+#   build ok (one chunk-size warning), lint clean, 23 files / 135 tests passed
 ```
 
 ## Security model and known limitations
