@@ -125,7 +125,7 @@ for live mode. Without it the app runs on demo data.
 | `npm run dev` | Vite dev server on http://127.0.0.1:3000 (`-- --host` to listen on the network) |
 | `npm run build` | type check (`tsc -b`) and production build into `dist/` (emptied first); Flask serves `dist/` |
 | `npm run lint` | ESLint, zero warnings allowed |
-| `npm test` | Vitest: 124 tests in 21 files (store, API client and repository with mocked `fetch`, components in jsdom) |
+| `npm test` | Vitest: 134 tests in 23 files (store, API client and repository with mocked `fetch`, components in jsdom, Vite config) |
 | `npm run format` | Prettier |
 
 ### Environment variables (optional)

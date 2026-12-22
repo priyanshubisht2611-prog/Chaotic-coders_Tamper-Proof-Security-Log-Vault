@@ -8,19 +8,22 @@ Every number below was observed in these runs; nothing is extrapolated.
 
 | Suite | Command | Result |
 |---|---|---|
-| Backend, no chain | `python -m pytest backend/tests -q` | 309 passed, 10 skipped (the 10 need a Hardhat node) |
-| Backend chain + integration, node running | `python -m pytest backend/tests -q -k "integration or chain"` | 136 passed |
-| Backend, node running | `python -m pytest backend/tests -q` | 319 passed |
+| Backend, no chain | `python -m pytest backend/tests -q` | 315 passed, 12 skipped (the 12 need a Hardhat node) |
+| Backend chain + integration, node running | `python -m pytest backend/tests -q -k "integration or chain"` | 138 passed |
+| Backend, node running | `python -m pytest backend/tests -q` | 327 passed |
 | Contracts | `cd blockchain && npm ci && npx hardhat test` | 14 passing (includes the Merkle vectors shared with the Python tests) |
 | Frontend build | `cd frontend && npm ci && npm run build` | ok, one warning: a chunk larger than 500 kB |
 | Frontend lint | `npm run lint` | clean (zero warnings allowed) |
-| Frontend unit/component | `npx vitest run` | 21 files, 124 tests passed |
+| Frontend unit/component | `npx vitest run` | 23 files, 134 tests passed |
 
 The Python environment was a fresh venv with
 `pip install -r backend/requirements.txt -r backend/requirements-dev.txt -r blockchain/requirements.txt`.
 The suites were run again from a clean clone after `bash scripts/setup.sh`, with
 the same counts; the "node running" rows used a standalone `npx hardhat node` on
-port 8545 with no other process sending transactions.
+port 8545 with no other process sending transactions. The counts above were
+updated on 2026-12-22 after the reset, Vite host and toast fixes (re-run with the
+existing venv and `node_modules`; the "node running" rows on a Hardhat node on
+port 8731).
 
 ## End-to-end scenario (local Hardhat node)
 
