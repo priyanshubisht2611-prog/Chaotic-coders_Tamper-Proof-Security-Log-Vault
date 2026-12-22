@@ -14,8 +14,9 @@ How a window is judged (see the status table in docs/API.md):
 3. Without a chain, windows are compared to their local seals only. A match
    is PENDING_ANCHOR, never INTACT, so nobody is told a window is protected
    by the blockchain when it is not. The chain structure is checked too: the
-   first window must start from the genesis hash at the expected id, and each
-   record must link to the one before it.
+   first window must start at the expected id from the genesis hash (or, after
+   a reset, from the last window hash of the archived run), and each record
+   must link to the one before it.
 4. A malformed record is TAMPERED on its own; the other windows are still judged.
 5. Anchored windows of an archived run (archive_and_reset) are re-verified
    against their archive folder instead of being reported MISSING.
@@ -95,7 +96,7 @@ class LocalWindow:
     recomputed  hash of its current log lines, or None if they are all gone
     problem     some of its log lines are gone (text) or None
     broken      the record does not fit the chain (wrong previous_hash, id gap,
-                first window not starting from genesis) or None
+                first window not starting from the run's start hash) or None
     error       the record itself is malformed (cannot be judged) or None
     """
 
@@ -108,13 +109,15 @@ class LocalWindow:
         self.error = None
 
 
-def _recompute_local(chain, all_lines, first_id=0):
+def _recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENESIS_HASH):
     """Recompute every record of `chain` from `all_lines` (windows occupy
     consecutive lines, in chain order). Never raises: a malformed record is
     reported on that record only, so one bad entry cannot hide the others.
 
     first_id: the id the first window must have (0, or the id after the last
-    archived run). Together with the genesis check this catches removal of the
+    archived run). first_previous: the previous_hash the first window must have
+    (GENESIS_HASH, or after a reset the last window hash of the archived run,
+    see hash_windows.start_hash_of_run). Together these catch removal of the
     OLDEST records, which the previous_hash link alone cannot see."""
     out = []
     position = 0
@@ -160,9 +163,16 @@ def _recompute_local(chain, all_lines, first_id=0):
         # rewritten records. Every record must link to the one before it, and
         # the first one must start the chain.
         if before is None:
-            if entry.get("previous_hash") not in (vault_hash.GENESIS_HASH, "", None):
+            # A vault that was never reset starts from the genesis hash; after a
+            # reset the run continues from the archived run's last window hash.
+            allowed = ((vault_hash.GENESIS_HASH, "", None) if first_previous == vault_hash.GENESIS_HASH
+                       else (first_previous,))
+            if entry.get("previous_hash") not in allowed:
                 w.broken = ("the first window does not start from the genesis hash "
-                            "(older window records were removed)")
+                            "(older window records were removed)"
+                            if first_previous == vault_hash.GENESIS_HASH else
+                            "the first window does not link to the last window hash of the "
+                            "archived run (older window records were removed or rewritten)")
             elif w.window_id != first_id:
                 w.broken = (f"the first window should have id {first_id}, not {w.window_id} "
                             "(older records were removed, or ids were renumbered)")
@@ -252,7 +262,7 @@ def _archived_rows(runs, archived_ids, checks):
     for run in runs:
         known.update(run.get("known_problems") or {})
     rows = []
-    for run in runs:
+    for index, run in enumerate(runs):
         ids = [wid for wid in archived_ids
                if int(run["first_window_id"]) <= wid < int(run["next_window_id"])]
         if not ids:
@@ -268,7 +278,8 @@ def _archived_rows(runs, archived_ids, checks):
             unreadable = str(e)
         else:
             unreadable = None
-        by_id = {w.window_id: w for w in _recompute_local(chain, lines, int(run["first_window_id"]))}
+        by_id = {w.window_id: w for w in _recompute_local(
+            chain, lines, int(run["first_window_id"]), hash_windows.start_hash_of_run(runs, index))}
         label = f"Archived in {run['archived_to']}"
         for wid in ids:
             result = checks[wid]
@@ -312,14 +323,15 @@ def get_report():
             try:
                 runs = hash_windows.load_archived_runs()
                 first_id = hash_windows.first_window_id(runs)
+                first_previous = hash_windows.run_start_hash(runs)
             except (ValueError, OSError, KeyError, TypeError) as e:
-                runs, first_id = [], 0
+                runs, first_id, first_previous = [], 0, vault_hash.GENESIS_HASH
                 problems.append(f"{LOCAL_VAULT_ERROR} archived_runs.json is unreadable: {e}")
     except (TimeoutError, OSError) as e:
-        first_id = 0
+        first_id, first_previous = 0, vault_hash.GENESIS_HASH
         problems.append(f"{LOCAL_VAULT_ERROR} the vault is locked by another process: {e}")
 
-    local = _recompute_local(chain, all_lines, first_id)
+    local = _recompute_local(chain, all_lines, first_id, first_previous)
 
     try:
         client, reason = chain_client.get_client()

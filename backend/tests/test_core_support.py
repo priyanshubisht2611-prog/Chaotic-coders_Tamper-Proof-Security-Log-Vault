@@ -19,6 +19,7 @@ if BACKEND_DIR not in sys.path:
 
 import chain_client  # noqa: E402  (needs the sys.path line above)
 import state_io  # noqa: E402
+import vault_hash  # noqa: E402
 
 # Modules that read config at import time, in dependency order.
 RELOADED = ["config", "hash_windows", "verification_core", "verify", "live_demo", "log_generator"]
@@ -47,17 +48,32 @@ class FakeChain(chain_client.ChainClient):
     def anchored_batches(self):
         return list(self.batches)
 
+    def next_window_id(self):
+        return max(self.anchors, default=-1) + 1
+
     def anchor_pending(self, chain_entries):
-        new = [e for e in chain_entries if e["window_id"] not in self.anchors]
+        """Like the real client: pending windows must continue the anchored
+        sequence (next id, linked to the last anchored hash), else ChainError."""
+        new = sorted((e for e in chain_entries if e["window_id"] not in self.anchors),
+                     key=lambda e: e["window_id"])
         if not new:
             return {"anchored": [], "batch_id": None, "tx_hash": None}
+        expected_id = self.next_window_id()
+        expected_prev = self.batches[-1]["last_window_hash"] if self.batches else vault_hash.GENESIS_HASH
+        for e in new:
+            if e["window_id"] != expected_id:
+                raise chain_client.ChainError(f"expects window {expected_id} next, got {e['window_id']}")
+            if e["previous_hash"] != expected_prev:
+                raise chain_client.ChainError(f"window {e['window_id']} does not link to the previous window hash")
+            expected_id, expected_prev = expected_id + 1, e["window_hash"]
         batch_id = len(self.batches)
         for e in new:
             self.anchors[e["window_id"]] = (e["window_hash"], batch_id)
         ids = [e["window_id"] for e in new]
         self.batches.append({"batch_id": batch_id, "first_window_id": min(ids),
                              "last_window_id": max(ids), "merkle_root": "00" * 32,
-                             "anchored_at": 0, "anchored_by": "0xtest"})
+                             "anchored_at": 0, "anchored_by": "0xtest",
+                             "last_window_hash": new[-1]["window_hash"]})
         return {"anchored": ids, "batch_id": batch_id, "tx_hash": "0x" + "ab" * 32}
 
     def check_windows(self, window_hashes):

@@ -17,7 +17,9 @@ folder:  SENTINEL_DATA_DIR=/tmp/sv-demo python backend/live_demo.py
 
 With a chain: start "npx hardhat node" and deploy the contract first (see the
 blockchain README). Window ids continue after a reset (they are never reused),
-so the anchors of earlier runs stay valid and never collide with new windows.
+so the anchors of earlier runs stay valid and never collide with new windows,
+and the first new window links to the last window hash of the archived run, so
+new windows are anchored as the next batch of the same contract.
 
 This module also provides tamper_window() and archive_and_reset(), used by the
 API (/api/simulate-attack and the dual-custody "reset_demo" action).
@@ -152,16 +154,45 @@ def _files_to_archive():
                   and not name.endswith(".lock") and not name.startswith(".tmp-"))
 
 
-def _first_id_after_anchors():
-    """First window id after every window anchored on-chain (0 if none or offline)."""
+def _anchored_tip():
+    """(first window id after every window anchored on-chain, lastWindowHash of
+    the newest batch). (0, None) if nothing is anchored or the chain is offline."""
     client, _ = chain_client.get_client()
     if client is None:
-        return 0
+        return 0, None
     try:
-        return max([int(b["last_window_id"]) + 1 for b in client.anchored_batches()] + [0])
+        batches = client.anchored_batches()
     except Exception as e:  # chain trouble must not block a reset; local ids still count
         print(f"[live_demo] could not read on-chain batches during reset: {e}")
-        return 0
+        return 0, None
+    if not batches:
+        return 0, None
+    newest = max(batches, key=lambda b: int(b["last_window_id"]))
+    return int(newest["last_window_id"]) + 1, newest.get("last_window_hash")
+
+
+def _run_end_hash(chain, runs, next_id, after_anchors, anchored_last_hash):
+    """Hash of window next_id - 1, the newest window of the global sequence when
+    this run is archived. The first window of the next run links to it, so the
+    hash chain and the contract's append-only sequence continue across a reset.
+
+    - All of it anchored (the newest anchor is window next_id - 1): the on-chain
+      lastWindowHash, which anchor_pending checks the next batch against. It
+      stays right even if the newest local record was deleted (demo attack 2).
+    - Otherwise the newest sealed record of this run, whose window will be
+      anchored from the archive before the new run (hash_windows.chain_for_anchoring).
+    - Nothing sealed in this run: the link this run started from carries over."""
+    if anchored_last_hash and after_anchors == next_id:
+        return vault_hash.from_bytes32(anchored_last_hash)
+    records = [e for e in chain if isinstance(e, dict) and isinstance(e.get("window_id"), int)
+               and not isinstance(e.get("window_id"), bool)]
+    if records:
+        newest = max(records, key=lambda e: e["window_id"])
+        try:
+            return chain_client.parse_hash(newest.get("window_hash"))
+        except ValueError:
+            pass            # a corrupted seal: anchoring will refuse this history anyway
+    return hash_windows.run_start_hash(runs)
 
 
 def _next_free_window_id(chain, after_anchors):
@@ -187,7 +218,10 @@ def archive_and_reset():
 
     Window ids do NOT restart at 0: the archived run's id range is recorded in
     archived_runs.json and new windows continue after it, so they never collide
-    with anchors that are already on the blockchain. The windows that were
+    with anchors that are already on the blockchain. The hash chain does not
+    restart either: the run's last window hash is recorded too
+    ("last_window_hash") and the first new window links to it instead of to
+    the genesis hash, so the new windows can be anchored as the next batch. The windows that were
     already TAMPERED/MISSING are recorded too, so the fresh vault does not keep
     reporting them, while any later change to the archive is still caught.
     Evidence is moved, never deleted. Returns {"archived_to": path}."""
@@ -199,7 +233,7 @@ def archive_and_reset():
         target = os.path.join(ARCHIVE_DIR, f"{stamp}-{suffix}")
         suffix += 1
     os.makedirs(target)
-    after_anchors = _first_id_after_anchors()      # network calls: done before taking the locks
+    after_anchors, anchored_last_hash = _anchored_tip()   # network calls: done before taking the locks
     # Problems the admins archive knowingly (e.g. the windows attacked in a demo).
     # Archived windows are still re-verified later; only a CHANGE is reported.
     known_problems = {str(w["window_id"]): w["status"] for w in vc.get_report()["windows"]
@@ -225,6 +259,7 @@ def archive_and_reset():
             "archived_to": os.path.relpath(target, config.DATA_DIR).replace(os.sep, "/"),
             "archived_at": hash_windows.utc_now_iso(),
             "known_problems": known_problems,
+            "last_window_hash": _run_end_hash(old_chain, runs, next_id, after_anchors, anchored_last_hash),
         })
         state_io.write_json(hash_windows.ARCHIVED_RUNS_FILE, runs)
         state_io.write_text(LOG_FILE, "")
@@ -273,7 +308,7 @@ def anchor(client, reason):
         print("  Windows are sealed locally only. They are NOT anchored.")
         return False
     try:
-        result = client.anchor_pending(state_io.read_json(CHAIN_FILE, default=[]))
+        result = client.anchor_pending(hash_windows.chain_for_anchoring(client.next_window_id()))
     except Exception as e:      # ChainError or a transport error
         print(f"  Anchoring FAILED: {e}")
         return False

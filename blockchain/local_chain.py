@@ -19,10 +19,11 @@ def load_entries():
     return sorted(entries, key=lambda e: int(e["window_id"]))
 
 
-def read_log_lines():
-    """All lines of logs.txt ([] if the file does not exist)."""
+def read_log_lines(path=None):
+    """All lines of logs.txt, or of the log file at `path` (e.g. in an archive
+    folder); [] if the file does not exist."""
     try:
-        with open(config.LOG_FILE, "r", encoding="utf-8") as f:
+        with open(path or config.LOG_FILE, "r", encoding="utf-8") as f:
             return f.readlines()
     except FileNotFoundError:
         return []

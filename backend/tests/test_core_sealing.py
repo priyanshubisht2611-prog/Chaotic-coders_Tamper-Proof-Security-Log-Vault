@@ -145,7 +145,7 @@ def test_archive_and_reset_moves_evidence_and_continues_ids(vault):
     """Ids are never reused after a reset (review finding: reused ids collided
     with the old run's on-chain anchors)."""
     seal(vault, "old 1", "old 2")
-    seal(vault, "old 3")
+    last_old = seal(vault, "old 3")
     result = vault.live_demo.archive_and_reset()
     archived = result["archived_to"]
     assert os.path.dirname(archived) == vault.config.ARCHIVE_DIR
@@ -158,12 +158,101 @@ def test_archive_and_reset_moves_evidence_and_continues_ids(vault):
     assert [(r["first_window_id"], r["next_window_id"]) for r in runs] == [(0, 2)]
     assert os.path.normpath(os.path.join(vault.data_dir, runs[0]["archived_to"])) == os.path.normpath(archived)
 
+    # The hash chain continues too (it used to restart from genesis, so the new
+    # windows could never be anchored after the old ones).
+    assert runs[0]["last_window_hash"] == last_old["window_hash"]
     entry = seal(vault, "new run")
-    assert entry["window_id"] == 2 and entry["previous_hash"] == vault_hash.GENESIS_HASH
-    assert vault.statuses() == [(2, "PENDING_ANCHOR")]
+    assert entry["window_id"] == 2 and entry["previous_hash"] == last_old["window_hash"]
+    assert vault.statuses() == [(2, "PENDING_ANCHOR")]    # offline check accepts the link
 
     vault.live_demo.archive_and_reset()                   # a second reset continues again
-    assert seal(vault, "third run")["window_id"] == 3
+    third = seal(vault, "third run")
+    assert third["window_id"] == 3 and third["previous_hash"] == entry["window_hash"]
+    assert vault.statuses() == [(3, "PENDING_ANCHOR")]
+
+
+# ---- the hash chain across resets (regression: reset broke anchoring) ----------------
+
+def test_a_vault_that_was_never_reset_starts_from_genesis(vault):
+    assert vault.hash_windows.run_start_hash() == vault_hash.GENESIS_HASH
+    assert seal(vault, "first")["previous_hash"] == vault_hash.GENESIS_HASH
+    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
+
+
+def test_after_reset_a_first_window_from_genesis_is_reported_offline(vault):
+    """The offline link check now expects the archived run's last hash, so a
+    rewritten first record (re-linked to genesis) is still caught."""
+    seal(vault, "old")
+    vault.live_demo.archive_and_reset()
+    seal(vault, "new")
+    chain = read_chain(vault)
+    chain[0]["previous_hash"] = vault_hash.GENESIS_HASH
+    chain[0]["window_hash"] = vault_hash.window_hash(vault_hash.GENESIS_HASH, ["new"])
+    state_io.write_json(vault.config.CHAIN_FILE, chain)
+    windows = vault.verification_core.get_report()["windows"]
+    assert [(w["window_id"], w["status"]) for w in windows] == [(1, "TAMPERED")]
+    assert "does not link to the last window hash of the archived run" in windows[0]["reason"]
+
+
+def test_reset_twice_without_new_windows_keeps_the_link(vault):
+    last = seal(vault, "a")
+    vault.live_demo.archive_and_reset()
+    vault.live_demo.archive_and_reset()                   # nothing sealed in between
+    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    assert [r["last_window_hash"] for r in runs] == [last["window_hash"]] * 2
+    assert seal(vault, "b")["previous_hash"] == last["window_hash"]
+
+
+def test_runs_archived_before_the_link_was_recorded_still_verify(vault):
+    """archived_runs.json written by the old code has no last_window_hash; the
+    run after it started from genesis and must not be reported as broken."""
+    seal(vault, "old")
+    vault.live_demo.archive_and_reset()
+    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    del runs[0]["last_window_hash"]
+    state_io.write_json(vault.hash_windows.ARCHIVED_RUNS_FILE, runs)
+    assert seal(vault, "new")["previous_hash"] == vault_hash.GENESIS_HASH
+    assert vault.statuses() == [(1, "PENDING_ANCHOR")]
+
+
+def test_reset_after_anchoring_links_to_the_anchored_last_hash(vault):
+    """Even when the newest record was deleted before the reset (demo attack 2),
+    the new run links to what the contract holds, so it can still be anchored."""
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w}")
+    anchored_last = read_chain(vault)[-1]["window_hash"]
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [0, 1, 2] in batch 0"
+    vault.live_demo.attack_delete_window(2)
+    vault.live_demo.archive_and_reset()
+    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    assert runs[0]["last_window_hash"] == anchored_last
+
+    seal(vault, "n3")
+    seal(vault, "n4")
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [3, 4] in batch 1"
+    assert fake.batches[-1]["first_window_id"] == 3
+    # Window 2 was MISSING when archived (known problem); everything else is INTACT.
+    assert vault.statuses() == [(3, "INTACT"), (4, "INTACT")]
+
+
+def test_reset_of_a_run_that_was_never_anchored(vault):
+    """The archived windows were never anchored: anchoring the new run anchors
+    them first, from the archive, so the on-chain sequence has no gap."""
+    seal(vault, "old a")
+    seal(vault, "old b")                                  # chain offline: not anchored
+    vault.live_demo.archive_and_reset()
+    seal(vault, "new a")
+    seal(vault, "new b")
+    assert vault.statuses() == [(2, "PENDING_ANCHOR"), (3, "PENDING_ANCHOR")]
+
+    fake = vault.use_chain()
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [0, 1, 2, 3] in batch 0"
+    assert fake.next_window_id() == 4
+    report = vault.verification_core.get_report()
+    assert [(w["window_id"], w["status"]) for w in report["windows"]] == [(2, "INTACT"), (3, "INTACT")]
+    assert report["chain"]["reason"] is None
+    assert vault.hash_windows.anchor_new_windows() == "nothing new to anchor"
 
 
 def test_reset_with_chain_new_windows_are_pending_then_intact(vault):

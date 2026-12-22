@@ -18,6 +18,13 @@ Design notes (why it works this way):
   a new window 0 would collide with the old anchor 0. archived_runs.json
   records which id range each archived run used; a fresh vault continues after
   the highest of them.
+- The hash chain does not restart either. The contract's window sequence is
+  append-only and contiguous, so the first window after a reset links to the
+  last window hash of the archived run (archived_runs.json "last_window_hash",
+  which is the anchored lastWindowHash when that run was anchored). Only a
+  vault that was never reset starts from GENESIS_HASH. Windows of an archived
+  run that were never anchored are anchored first, from their archive folder
+  (chain_for_anchoring), so the on-chain sequence has no gap.
 - Each entry stores window_start (the previous seal) and window_end (this
   seal), so it says exactly which period its lines were appended in. The loop
   seals on wall-clock boundaries (e.g. on the hour for 3600 s windows).
@@ -58,14 +65,22 @@ def utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_hash(value):
+    """True for a hash in hash_chain.json format: 64 lowercase hex chars, no 0x."""
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def load_archived_runs():
-    """[{"first_window_id", "next_window_id", "archived_to", "archived_at"}, ...]:
-    the window id range [first, next) used by each archived vault run, and the
-    archive folder (relative to DATA_DIR) that holds its evidence."""
+    """[{"first_window_id", "next_window_id", "archived_to", "archived_at",
+    "last_window_hash", "known_problems"}, ...]: the window id range
+    [first, next) used by each archived vault run, the archive folder (relative
+    to DATA_DIR) that holds its evidence, and the hash the next run links to.
+    Runs archived before "last_window_hash" was recorded do not have it."""
     runs = state_io.read_json(ARCHIVED_RUNS_FILE, default=[])
     ok = isinstance(runs, list) and all(
         isinstance(r, dict) and isinstance(r.get("first_window_id"), int)
         and isinstance(r.get("next_window_id"), int) and isinstance(r.get("archived_to"), str)
+        and (r.get("last_window_hash") is None or _is_hash(r.get("last_window_hash")))
         for r in runs)
     if not ok:
         raise ValueError(f"{ARCHIVED_RUNS_FILE} is not a valid list of archived runs")
@@ -76,6 +91,66 @@ def first_window_id(runs=None):
     """Id of the first window of the CURRENT run: right after every archived run."""
     runs = load_archived_runs() if runs is None else runs
     return max([r["next_window_id"] for r in runs] + [0])
+
+
+def start_hash_of_run(runs, index):
+    """previous_hash that the first window of runs[index] must have
+    (index == len(runs): the current run).
+
+    The first run starts from GENESIS_HASH. Every later run continues the hash
+    chain: it links to the "last_window_hash" recorded when the run before it
+    was archived. A run archived by an older version has no such record; the
+    run after it started from GENESIS_HASH, so that is still what is expected."""
+    if index <= 0:
+        return vault_hash.GENESIS_HASH
+    return runs[index - 1].get("last_window_hash") or vault_hash.GENESIS_HASH
+
+
+def run_start_hash(runs=None):
+    """previous_hash of the first window of the CURRENT run: GENESIS_HASH for a
+    vault that was never reset, else the last window hash of the archived run."""
+    runs = load_archived_runs() if runs is None else runs
+    return start_hash_of_run(runs, len(runs))
+
+
+def archived_runs_to_anchor(next_window_id, runs=None):
+    """Archived runs that still have windows the contract has not anchored
+    (ids >= next_window_id), oldest first, as
+    [{"run": run, "folder": absolute archive folder, "chain": its hash_chain.json}].
+    A run whose archive cannot be read is left out; anchoring then stops at the
+    gap (chain_client refuses non-contiguous windows) instead of skipping it."""
+    runs = load_archived_runs() if runs is None else runs
+    out = []
+    for run in sorted(runs, key=lambda r: r["first_window_id"]):
+        if run["next_window_id"] <= next_window_id:
+            continue
+        folder = os.path.join(config.DATA_DIR, run["archived_to"])
+        try:
+            chain = state_io.read_json(os.path.join(folder, "hash_chain.json"), default=[])
+        except (OSError, ValueError):
+            continue
+        if isinstance(chain, list):
+            out.append({"run": run, "folder": folder, "chain": chain})
+    return out
+
+
+def unanchored_archived_entries(item, next_window_id):
+    """The records of one archived_runs_to_anchor() item that are not anchored yet."""
+    run = item["run"]
+    return [e for e in item["chain"]
+            if isinstance(e, dict) and isinstance(e.get("window_id"), int)
+            and next_window_id <= e["window_id"]
+            and run["first_window_id"] <= e["window_id"] < run["next_window_id"]]
+
+
+def chain_for_anchoring(next_window_id, runs=None):
+    """The entries to give chain_client.anchor_pending(): the sealed records of
+    archived runs that were never anchored (the contract only takes window ids
+    in order, so they must go first), then the current hash_chain.json."""
+    archived = []
+    for item in archived_runs_to_anchor(next_window_id, runs):
+        archived += unanchored_archived_entries(item, next_window_id)
+    return archived + load_chain()
 
 
 def load_chain():
@@ -96,10 +171,12 @@ def save_state(state):
     state_io.write_json(STATE_FILE, state)
 
 
-def get_last_hash(chain):
-    """previous_hash for the next window: genesis for an empty chain."""
+def get_last_hash(chain, runs=None):
+    """previous_hash for the next window. For an empty chain: GENESIS_HASH in a
+    vault that was never reset, else the last window hash of the archived run
+    (see run_start_hash)."""
     if not chain:
-        return vault_hash.GENESIS_HASH
+        return run_start_hash(runs)
     return chain[-1]["window_hash"]
 
 
@@ -203,7 +280,7 @@ def anchor_new_windows():
     if client is None:
         return f"not anchored (chain offline: {reason})"
     try:
-        result = client.anchor_pending(load_chain())
+        result = client.anchor_pending(chain_for_anchoring(client.next_window_id()))
     except Exception as e:  # ChainError or a transport error: keep sealing locally
         return f"not anchored (anchoring failed: {e})"
     anchored = result.get("anchored") or []
