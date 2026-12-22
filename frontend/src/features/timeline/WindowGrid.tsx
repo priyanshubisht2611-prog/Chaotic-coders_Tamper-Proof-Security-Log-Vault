@@ -1,9 +1,17 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Filter, X, Search, Layers } from 'lucide-react';
-import { useVaultStore, selectFilteredWindows, selectIntactCount, selectTamperedCount, selectMissingCount } from '@/store/useVaultStore';
-import { LogWindow } from '@/types/log';
+import { useVaultStore, selectFilteredWindows, StatusFilter } from '@/store/useVaultStore';
+import { LogWindow, STATUS_LABEL } from '@/types/log';
 import { WindowCard } from './WindowCard';
+
+const FILTERS: { value: StatusFilter; label: string; active: string; idle: string }[] = [
+  { value: 'all', label: 'All', active: 'bg-[#2f6bff]/20 text-white border border-[#2f6bff]/50 font-bold', idle: 'hover:text-white hover:bg-white/5' },
+  { value: 'intact', label: 'Intact', active: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 font-bold', idle: 'hover:text-emerald-400 hover:bg-emerald-500/5' },
+  { value: 'tampered', label: 'Tampered', active: 'bg-[#e11d2e]/20 text-[#ff4d5a] border border-[#e11d2e]/50 font-bold', idle: 'hover:text-[#ff4d5a] hover:bg-[#e11d2e]/5' },
+  { value: 'missing', label: 'Missing', active: 'bg-neutral-800 text-neutral-200 border border-neutral-600 font-bold', idle: 'hover:text-neutral-300 hover:bg-white/5' },
+  { value: 'pending_anchor', label: 'Pending', active: 'bg-sky-500/20 text-sky-200 border border-sky-500/50 font-bold', idle: 'hover:text-sky-300 hover:bg-sky-500/5' },
+];
 
 const containerVariants = {
   hidden: { opacity: 0 },
@@ -39,10 +47,6 @@ export const WindowGrid: React.FC = () => {
   const windowSearchQuery = useVaultStore((s) => s.windowSearchQuery);
   const setWindowSearchQuery = useVaultStore((s) => s.setWindowSearchQuery);
 
-  const intactCount = useVaultStore(selectIntactCount);
-  const tamperedCount = useVaultStore(selectTamperedCount);
-  const missingCount = useVaultStore(selectMissingCount);
-
   const filteredWindows = useVaultStore(selectFilteredWindows);
 
   const isFiltered = statusFilter !== 'all' || windowSearchQuery.trim() !== '';
@@ -57,59 +61,29 @@ export const WindowGrid: React.FC = () => {
       {/* Filter and Search Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-1">
         {/* Status Filter Tabs */}
-        <div className="flex items-center gap-1.5 text-xs font-mono">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono" role="group" aria-labelledby="window-filter-label">
           <div className="flex items-center space-x-1 text-vault-muted mr-1">
             <Filter className="w-3.5 h-3.5 text-[#2f6bff]" />
-            <span className="text-[11px] uppercase tracking-wider text-white/50">Filter:</span>
+            <span className="text-[11px] uppercase tracking-wider text-white/50" id="window-filter-label">Filter:</span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setStatusFilter('all')}
-            className={`px-2.5 py-1 rounded-lg transition-colors ${
-              statusFilter === 'all'
-                ? 'bg-[#2f6bff]/20 text-white border border-[#2f6bff]/50 font-bold'
-                : 'text-white/60 hover:text-white hover:bg-white/5 border border-transparent'
-            }`}
-          >
-            All ({windows.length})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('intact')}
-            className={`px-2.5 py-1 rounded-lg transition-colors ${
-              statusFilter === 'intact'
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 font-bold'
-                : 'text-white/60 hover:text-emerald-400 hover:bg-emerald-500/5 border border-transparent'
-            }`}
-          >
-            Intact ({intactCount})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('tampered')}
-            className={`px-2.5 py-1 rounded-lg transition-colors ${
-              statusFilter === 'tampered'
-                ? 'bg-[#e11d2e]/20 text-[#ff4d5a] border border-[#e11d2e]/50 font-bold'
-                : 'text-white/60 hover:text-[#ff4d5a] hover:bg-[#e11d2e]/5 border border-transparent'
-            }`}
-          >
-            Tampered ({tamperedCount})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('missing')}
-            className={`px-2.5 py-1 rounded-lg transition-colors ${
-              statusFilter === 'missing'
-                ? 'bg-neutral-800 text-neutral-200 border border-neutral-600 font-bold'
-                : 'text-white/60 hover:text-neutral-300 hover:bg-white/5 border border-transparent'
-            }`}
-          >
-            Missing ({missingCount})
-          </button>
+          {FILTERS.map((f) => {
+            const active = statusFilter === f.value;
+            const count = f.value === 'all' ? windows.length : windows.filter((w) => w.status === f.value).length;
+            return (
+              <button
+                key={f.value}
+                type="button"
+                onClick={() => setStatusFilter(f.value)}
+                aria-pressed={active}
+                className={`px-2.5 py-1 rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${
+                  active ? f.active : `text-white/60 border border-transparent ${f.idle}`
+                }`}
+              >
+                {f.label} ({count})
+              </button>
+            );
+          })}
         </div>
 
         {/* Search Input & Reset Filter */}
@@ -121,6 +95,7 @@ export const WindowGrid: React.FC = () => {
               value={windowSearchQuery}
               onChange={(e) => setWindowSearchQuery(e.target.value)}
               placeholder="Search ID, hash..."
+              aria-label="Search windows by id, hash, status or time"
               className="pl-8 pr-7 py-1 text-xs font-mono rounded-lg bg-white/5 border border-white/10 text-white placeholder-white/30 focus:outline-none focus:border-[#2f6bff]/50 w-44 transition-colors"
             />
             {windowSearchQuery && (
@@ -165,7 +140,7 @@ export const WindowGrid: React.FC = () => {
               No matching log windows
             </p>
             <p className="text-xs font-mono text-vault-muted max-w-sm">
-              No intervals match your active filter criteria ({statusFilter !== 'all' ? `status: ${statusFilter}` : ''} {windowSearchQuery ? `query: "${windowSearchQuery}"` : ''}).
+              No intervals match your active filter criteria ({statusFilter !== 'all' ? `status: ${STATUS_LABEL[statusFilter]}` : ''} {windowSearchQuery ? `query: "${windowSearchQuery}"` : ''}).
             </p>
             <button
               type="button"

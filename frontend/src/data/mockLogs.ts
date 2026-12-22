@@ -1,100 +1,77 @@
-import { LogWindow } from '@/types/log';
+/**
+ * Demo data, used only when the Flask backend is unreachable.
+ *
+ * The UI labels this as demo data. The hashes are a real v2 hash chain:
+ * frontend/scripts/generate_mock_chain.py computes them with
+ * backend/vault_hash.window_hash over made-up log lines, so each window's hash
+ * depends on the previous one, as in the real vault.
+ */
+import { LogWindow, VaultSnapshot } from '@/types/log';
+import type { ThreatReport } from '@/services/logRepository';
 
-export const INITIAL_MOCK_LOGS: readonly LogWindow[] = [
-  {
-    id: 1,
-    start: '2026-10-27T12:00:00Z',
-    end: '2026-10-27T12:05:00Z',
-    hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    anchoredAt: '2026-10-27T12:05:02Z',
-    status: 'intact',
-  },
-  {
-    id: 2,
-    start: '2026-10-27T12:05:00Z',
-    end: '2026-10-27T12:10:00Z',
-    hash: 'a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e',
-    anchoredAt: '2026-10-27T12:10:02Z',
-    status: 'intact',
-  },
-  {
-    id: 3,
-    start: '2026-10-27T12:10:00Z',
-    end: '2026-10-27T12:15:00Z',
-    hash: 'b6f693226315f0d84713edfb135091512f7711f35fa6714d67fa39f74e813955',
-    anchoredAt: '2026-10-27T12:15:03Z',
-    status: 'intact',
-  },
-  {
-    id: 4,
-    start: '2026-10-27T12:15:00Z',
-    end: '2026-10-27T12:20:00Z',
-    hash: '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8',
-    anchoredAt: '2026-10-27T12:20:02Z',
-    status: 'intact',
-  },
-  {
-    id: 5,
-    start: '2026-10-27T12:20:00Z',
-    end: '2026-10-27T12:25:00Z',
-    hash: '4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a',
-    anchoredAt: '2026-10-27T12:25:02Z',
-    status: 'intact',
-  },
-  {
-    id: 6,
-    start: '2026-10-27T12:25:00Z',
-    end: '2026-10-27T12:30:00Z',
-    hash: 'ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d',
-    anchoredAt: '2026-10-27T12:30:03Z',
-    status: 'intact',
-  },
-  {
-    id: 7,
-    start: '2026-10-27T12:30:00Z',
-    end: '2026-10-27T12:35:00Z',
-    hash: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
-    anchoredAt: '2026-10-27T12:35:02Z',
-    status: 'intact',
-  },
-  {
-    id: 8,
-    start: '2026-10-27T12:35:00Z',
-    end: '2026-10-27T12:40:00Z',
-    hash: 'eccbc87e4b5ce2fe28308fd9f2a7baf3a87ff679a2f3e71d9181a67b7542122c',
-    anchoredAt: '2026-10-27T12:40:02Z',
-    status: 'intact',
-  },
-  {
-    id: 9,
-    start: '2026-10-27T12:40:00Z',
-    end: '2026-10-27T12:45:00Z',
-    hash: 'c81e728d9d4c2f636f067f89cc14862c1f300daee3a4fcf3f4976d5d7fb78a9c',
-    anchoredAt: '2026-10-27T12:45:04Z',
-    status: 'intact',
-  },
-  {
-    id: 10,
-    start: '2026-10-27T12:45:00Z',
-    end: '2026-10-27T12:50:00Z',
-    hash: 'c4ca4238a0b923820dcc509a6f75849bca532a8b27c622b7a95781a95a898b9a',
-    anchoredAt: '2026-10-27T12:50:02Z',
-    status: 'intact',
-  },
-  {
-    id: 11,
-    start: '2026-10-27T12:50:00Z',
-    end: '2026-10-27T12:55:00Z',
-    hash: '1679091c5a880faf6fb5e6087eb1b2dc0e58022946144e50304ef4c09d226a35',
-    anchoredAt: '2026-10-27T12:55:03Z',
-    status: 'intact',
-  },
-  {
-    id: 12,
-    start: '2026-10-27T12:55:00Z',
-    end: '2026-10-27T13:00:00Z',
-    hash: 'c9f0f895fb98ab9159f51fd0297e236d8005b7008e2b76ce93b95f533177ce03',
-    anchoredAt: '2026-10-27T13:00:02Z',
-    status: 'intact',
-  },
+export const DEMO_WINDOW_SECONDS = 3600;
+const DEMO_DAY_START = Date.parse('2026-12-22T00:00:00Z');
+
+const DEMO_CHAIN: ReadonlyArray<{ id: number; numLines: number; hash: string }> = [
+  { id: 0, numLines: 4, hash: '09d6479dc86eaa29f875a03961c8fd60350f6f94c2cbf12fd420f5dbdd03973c' },
+  { id: 1, numLines: 4, hash: 'e6ebb021be12cc472f6b58c5181e05d5968b114886e25343dab215754a4a822e' },
+  { id: 2, numLines: 4, hash: '7af7958e2c987e3a33fbeac010a2687657a2ae2b7ff9b2e1647cbc62f031eb66' },
+  { id: 3, numLines: 4, hash: 'f2e8c07597a721842991edde38afd1601df2b2d1eb63adf2229910142780e1db' },
+  { id: 4, numLines: 4, hash: 'f279947fda2010c63d4fbfa5457579071c2f8cf3a6e7ebed0c50fde75365448f' },
+  { id: 5, numLines: 4, hash: 'cb96453a9028ef2d1d1a72410d31d3715c237e3987f35b83a0d2f2c935a8b340' },
+  { id: 6, numLines: 4, hash: '4b266e3ef320982385f45df1dc0c6c73a8783548b46bb01797f283862230f73a' },
+  { id: 7, numLines: 4, hash: 'cf91ac9461fadc598f45004050b8c212036c221ccd390dc8fea37b51e78a6613' },
+  { id: 8, numLines: 4, hash: '01d583d86badf9c91496598dc13e0d8117c9b6168d9ca1df901a41baa62849ff' },
+  { id: 9, numLines: 4, hash: 'd8a1f8ee8f5037a022e988f2f5195b5e04008cbfc331730fdef81f6ca427d111' },
+  { id: 10, numLines: 4, hash: '49dd371e36f33f522e1008859a8619b5cf742e874b2bc1512ede9d7d13034ce1' },
+  { id: 11, numLines: 4, hash: '9eb46c70d1ace1a1d6daccdcd12f19963f5235a30c7a7952b01c4b2fe3f60e25' },
 ];
+
+/** Windows 0-7 sit in Merkle batch 0, 8-9 in batch 1; 10-11 are not anchored yet. */
+const demoBatch = (id: number): number | null => (id <= 7 ? 0 : id <= 9 ? 1 : null);
+
+export const INITIAL_MOCK_LOGS: readonly LogWindow[] = DEMO_CHAIN.map(({ id, numLines, hash }) => {
+  const batchId = demoBatch(id);
+  const anchored = batchId !== null;
+  const startMs = DEMO_DAY_START + id * DEMO_WINDOW_SECONDS * 1000;
+  return {
+    id,
+    start: new Date(startMs).toISOString(),
+    end: new Date(startMs + DEMO_WINDOW_SECONDS * 1000).toISOString(),
+    status: anchored ? 'intact' : 'pending_anchor',
+    reason: anchored ? 'Matches the on-chain anchor' : 'Matches its local seal; not anchored yet',
+    numLines,
+    hashVersion: 2,
+    sealedHash: hash,
+    recomputedHash: hash,
+    anchoredHash: anchored ? hash : null,
+    anchored,
+    batchId,
+  };
+});
+
+export const DEMO_SNAPSHOT_META: Omit<VaultSnapshot, 'windows' | 'emptyReason'> = {
+  windowSeconds: DEMO_WINDOW_SECONDS,
+  chain: { connected: true, chainId: 31337, address: null, reason: 'Simulated chain (demo data)' },
+  generatedAt: null,
+};
+
+/** Sample detections so the panel is not empty offline. Clearly labelled as demo data in the UI. */
+export const DEMO_THREATS: ThreatReport = {
+  scores: [
+    { user: 'mallory', score: 72, level: 'HIGH', reasons: ['9 AUTH_FAILURE', 'off-hours'] },
+    { user: 'eva', score: 35, level: 'MEDIUM', reasons: ['3 AUTH_FAILURE'] },
+    { user: 'alice', score: 10, level: 'LOW', reasons: ['normal activity'] },
+  ],
+  alerts: [
+    {
+      type: 'BRUTE_FORCE',
+      source_ip: '203.0.113.7',
+      user: 'mallory',
+      count: 9,
+      window_start: '2026-12-22T03:00:00Z',
+      window_end: '2026-12-22T03:05:00Z',
+      detail: '9 failed logins for one user from one IP (demo data)',
+    },
+  ],
+};

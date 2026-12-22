@@ -1,50 +1,35 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { attackReducer, AttackState } from './attackMachine';
 import { useVaultStore } from '@/store/useVaultStore';
-import { MockLogRepository } from '@/services/mockLogRepository';
+import { resetStoreForDemo } from '@/test/storeHelpers';
 
-describe('Attack Sequence Flow Completion', () => {
+describe('Attack cinematic completion', () => {
   beforeEach(async () => {
-    useVaultStore.getState().setRepository(new MockLogRepository());
-    await useVaultStore.getState().reset();
+    resetStoreForDemo();
     await useVaultStore.getState().fetchWindows();
   });
 
-  const simulateAttackFlow = async (triggerReason: 'ended' | 'error' | 'skip') => {
-    // 1. Idle -> Warning
+  const runCinematic = async (reason: 'ended' | 'error' | 'skip') => {
     let state: AttackState = 'idle';
     state = attackReducer(state, { type: 'TRIGGER_ATTACK' });
     expect(state).toBe('warning');
-
-    // 2. Warning -> Fighting (after 0.6s)
     state = attackReducer(state, { type: 'START_FIGHT' });
     expect(state).toBe('fighting');
-
-    // 3. Fighting termination via video ended, video error (e.g., wrong src), or Skip
-    expect(['ended', 'error', 'skip']).toContain(triggerReason);
+    expect(['ended', 'error', 'skip']).toContain(reason);
     state = attackReducer(state, { type: 'END_ATTACK' });
     expect(state).toBe('aftermath');
 
-    // 4. Aftermath: Tamper window 7
-    await useVaultStore.getState().tamperWindow(7);
-    const win7 = useVaultStore.getState().windows.find((w) => w.id === 7);
-    expect(win7?.status).toBe('tampered');
-    expect(win7?.detectedAt).toBeDefined();
+    // AttackOverlay calls the same store action as every Simulate button.
+    await useVaultStore.getState().runSimulation('tamper');
+    const tampered = useVaultStore.getState().windows.filter((w) => w.status === 'tampered');
+    expect(tampered).toHaveLength(1);
+    expect(useVaultStore.getState().selectedId).toBe(tampered[0].id);
 
-    // 5. Aftermath -> Idle
     state = attackReducer(state, { type: 'FINISH' });
     expect(state).toBe('idle');
   };
 
-  it('completes the attack sequence when villain video ends naturally', async () => {
-    await simulateAttackFlow('ended');
-  });
-
-  it('completes the attack sequence and tampers window 7 when video error occurs (e.g. invalid src)', async () => {
-    await simulateAttackFlow('error');
-  });
-
-  it('completes the attack sequence and tampers window 7 when user clicks Skip', async () => {
-    await simulateAttackFlow('skip');
-  });
+  it('completes when the villain video ends', () => runCinematic('ended'));
+  it('completes when the video fails to load', () => runCinematic('error'));
+  it('completes when the user presses Skip or Escape', () => runCinematic('skip'));
 });

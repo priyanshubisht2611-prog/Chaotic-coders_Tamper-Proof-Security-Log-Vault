@@ -1,13 +1,11 @@
 /**
- * NotificationPanel.tsx — Firebase Push Notification Control Panel
+ * NotificationPanel.tsx — browser push notifications and the alarm siren.
  *
- * Allows the user to:
- *  1. Enable browser push notifications (get FCM token)
- *  2. Register device with the Flask backend
- *  3. Test push notifications (send test alert)
- *  4. Manually trigger/stop the Vault alarm
- *
- * This panel mounts alongside the ControlBar and wires into the vault's anomaly state.
+ *  1. Enable push (only when Firebase is configured in .env.local)
+ *  2. Register this device with the backend (operator role)
+ *  3. Send a test push: reported as sent ONLY when the backend says it was
+ *  4. Siren: plays automatically on an integrity problem only if the user
+ *     turned sound on (ControlBar), and can always be silenced here.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -31,57 +29,19 @@ import {
   requestNotificationPermission,
   onForegroundMessage,
   getNotificationPermission,
+  isFirebaseConfigured,
 } from '@/services/firebase';
 import { startAlarm, stopAlarm, playAlertBeep, isAlarmActive } from '@/services/alarm';
-import { useVaultStore } from '@/store/useVaultStore';
+import { registerFcmToken, sendPushAlert } from '@/services/apiClient';
+import { hasRole } from '@/services/session';
+import { useVaultStore, describeError } from '@/store/useVaultStore';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
 type PermState = 'unsupported' | 'default' | 'granted' | 'denied';
 type RegisterState = 'idle' | 'loading' | 'success' | 'error';
 
-// ── Backend helpers ────────────────────────────────────────────────────────────
-
-// Demo API key — same key used across the project for simulate-attack and cloud-sync.
-// In a real deployment this would come from a user session token or env var.
-const DEMO_API_KEY = 'sk_demo_sec_999';
-
-async function registerTokenWithBackend(token: string): Promise<boolean> {
-  try {
-    const res = await fetch('/api/register-fcm-token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': DEMO_API_KEY,
-      },
-      body: JSON.stringify({ token }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function sendTestAlert(token: string): Promise<boolean> {
-  try {
-    const res = await fetch('/api/send-alert', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': DEMO_API_KEY,
-      },
-      body: JSON.stringify({
-        token,
-        title: '🚨 Sentinel Vault Test Alert',
-        body: 'Push notification system is working correctly. Your vault is being monitored.',
-        severity: 'test',
-      }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+const NOTIFICATION_ICON = '/icon-192.png';
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
@@ -97,6 +57,10 @@ export const NotificationPanel: React.FC = () => {
   const windows = useVaultStore((s) => s.windows);
   const addEvent = useVaultStore((s) => s.addEvent);
   const isBackendConnected = useVaultStore((s) => s.isBackendConnected);
+  const session = useVaultStore((s) => s.session);
+  const soundEnabled = useVaultStore((s) => s.soundEnabled);
+  const firebaseReady = isFirebaseConfigured();
+  const canRegister = isBackendConnected && hasRole(session, 'operator');
 
   const isAnomalous = windows.some(
     (w) => w.status === 'tampered' || w.status === 'missing',
@@ -112,47 +76,58 @@ export const NotificationPanel: React.FC = () => {
   // ── Auto-alarm on anomaly ─────────────────────────────────────────────────────
 
   useEffect(() => {
-    if (isAnomalous && !isAlarmActive()) {
-      startAlarm();
-      setAlarmOn(true);
-      addEvent('🔴 ALARM TRIGGERED: Vault anomaly detected — siren active', 'error');
-      // Show browser notification if permission already granted
+    if (isAnomalous) {
+      // Sound only with the user's opt-in (sound toggle in the control bar).
+      if (soundEnabled && !isAlarmActive()) {
+        startAlarm();
+        setAlarmOn(true);
+        addEvent('Alarm: integrity problem detected, siren on', 'error');
+      }
       if (permState === 'granted') {
         try {
-          new Notification('🚨 SENTINEL VAULT BREACH', {
-            body: 'Cryptographic anomaly detected in your security log vault!',
-            icon: '/favicon.ico',
-            requireInteraction: true,
+          new Notification('Sentinel Vault: integrity problem', {
+            body: 'A log window is tampered or missing.',
+            icon: NOTIFICATION_ICON,
             tag: 'sentinel-breach',
           });
         } catch {
           // Notification API may be blocked
         }
       }
-    } else if (!isAnomalous && isAlarmActive()) {
+    } else if (isAlarmActive()) {
       stopAlarm();
       setAlarmOn(false);
-      addEvent('✅ Alarm cleared: vault integrity restored', 'success');
+      addEvent('Alarm cleared: no tampered or missing windows', 'success');
     }
-  }, [isAnomalous, permState, addEvent]);
+  }, [isAnomalous, permState, addEvent, soundEnabled]);
+
+  // Muting must silence a siren that is already playing.
+  useEffect(() => {
+    if (!soundEnabled && isAlarmActive()) {
+      stopAlarm();
+      setAlarmOn(false);
+    }
+  }, [soundEnabled]);
 
   // ── Foreground FCM message handler ───────────────────────────────────────────
 
   useEffect(() => {
+    if (!firebaseReady) return;
     const unsub = onForegroundMessage((payload) => {
-      playAlertBeep();
-      addEvent(
-        `📲 Push notification received: ${payload.notification?.title ?? 'Alert'}`,
-        'warning',
-      );
-      setStatusMsg(`📲 ${payload.notification?.body ?? 'Alert received'}`);
+      if (useVaultStore.getState().soundEnabled) playAlertBeep();
+      addEvent(`Push notification received: ${payload.notification?.title ?? 'Alert'}`, 'warning');
+      setStatusMsg(payload.notification?.body ?? 'Alert received');
     });
     return unsub;
-  }, [addEvent]);
+  }, [addEvent, firebaseReady]);
 
   // ── Handlers ─────────────────────────────────────────────────────────────────
 
   const handleEnableNotifications = useCallback(async () => {
+    if (!firebaseReady) {
+      setStatusMsg('Firebase is not configured: fill in VITE_FIREBASE_* in frontend/.env.local (see .env.example).');
+      return;
+    }
     setRegisterState('loading');
     setStatusMsg('Requesting permission…');
 
@@ -171,35 +146,45 @@ export const NotificationPanel: React.FC = () => {
     }
 
     setFcmToken(token);
-    setStatusMsg('Registering device with backend…');
-
-    const ok = await registerTokenWithBackend(token);
-    if (ok) {
-      setRegisterState('success');
-      addEvent('📲 Push notifications enabled — device registered', 'success');
-      setStatusMsg('Device registered ✓ — you will receive breach alerts on this device.');
-    } else {
+    if (!canRegister) {
       setRegisterState('error');
       setStatusMsg(
         isBackendConnected
-          ? 'FCM token obtained but backend registration failed.'
-          : 'Backend offline — token saved locally only.',
+          ? 'Token obtained. Sign in as operator to register this device with the backend.'
+          : 'Backend offline: this device is not registered for alerts.',
       );
+      return;
     }
-  }, [addEvent, isBackendConnected]);
+    setStatusMsg('Registering device with backend…');
+    try {
+      const res = await registerFcmToken(token);
+      setRegisterState('success');
+      addEvent('Push notifications enabled: device registered', 'success');
+      setStatusMsg(res.message ?? 'Device registered for breach alerts.');
+    } catch (err) {
+      setRegisterState('error');
+      setStatusMsg(`Registration failed: ${describeError(err)}`);
+    }
+  }, [addEvent, isBackendConnected, canRegister, firebaseReady]);
 
   const handleTestAlert = useCallback(async () => {
     if (!fcmToken) return;
     setIsSendingTest(true);
     setStatusMsg('Sending test notification…');
-    const ok = await sendTestAlert(fcmToken);
-    setIsSendingTest(false);
-    if (ok) {
-      playAlertBeep();
-      addEvent('📬 Test push notification dispatched', 'info');
-      setStatusMsg('Test notification dispatched ✓ — check your device/browser.');
-    } else {
-      setStatusMsg('Failed to send test alert. Backend may be offline.');
+    try {
+      const res = await sendPushAlert({
+        token: fcmToken,
+        title: 'Sentinel Vault test alert',
+        body: 'Push notifications reach this device.',
+        severity: 'test',
+      });
+      addEvent(`Test push delivered to ${res.sent} device(s)`, 'info');
+      setStatusMsg(res.message ?? `Delivered to ${res.sent} device(s).`);
+    } catch (err) {
+      // e.g. 200 {success:false, message:"Firebase Admin SDK not configured..."}
+      setStatusMsg(`Test alert not sent: ${describeError(err)}`);
+    } finally {
+      setIsSendingTest(false);
     }
   }, [fcmToken, addEvent]);
 
@@ -207,11 +192,11 @@ export const NotificationPanel: React.FC = () => {
     if (alarmOn) {
       stopAlarm();
       setAlarmOn(false);
-      addEvent('🔕 Alarm manually silenced by operator', 'info');
+      addEvent('Alarm silenced', 'info');
     } else {
       startAlarm();
       setAlarmOn(true);
-      addEvent('🔔 Alarm manually triggered by operator', 'warning');
+      addEvent('Alarm test started', 'warning');
     }
   }, [alarmOn, addEvent]);
 
@@ -256,7 +241,7 @@ export const NotificationPanel: React.FC = () => {
             }`}
           >
             {alarmOn ? (
-              <BellRing className="w-4 h-4 animate-bounce" />
+              <BellRing className="w-4 h-4 motion-safe:animate-bounce" />
             ) : permState === 'granted' ? (
               <Bell className="w-4 h-4" />
             ) : (
@@ -270,7 +255,7 @@ export const NotificationPanel: React.FC = () => {
                 Push Notifications
               </span>
               {alarmOn && (
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded font-bold uppercase tracking-wider bg-[#e11d2e]/25 text-[#ff4d5a] border border-[#e11d2e]/40 animate-pulse">
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded font-bold uppercase tracking-wider bg-[#e11d2e]/25 text-[#ff4d5a] border border-[#e11d2e]/40 motion-safe:animate-pulse">
                   ALARM ACTIVE
                 </span>
               )}
@@ -314,7 +299,7 @@ export const NotificationPanel: React.FC = () => {
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-black/30 border border-white/5">
                 <div className="flex items-center space-x-3">
                   {alarmOn ? (
-                    <Volume2 className="w-4 h-4 text-[#ff4d5a] animate-pulse" />
+                    <Volume2 className="w-4 h-4 text-[#ff4d5a] motion-safe:animate-pulse" />
                   ) : (
                     <VolumeX className="w-4 h-4 text-white/40" />
                   )}
@@ -323,7 +308,11 @@ export const NotificationPanel: React.FC = () => {
                       Vault Alarm Siren
                     </p>
                     <p className="text-[10px] text-white/50">
-                      {alarmOn ? 'Siren running — click to silence' : 'Siren is off'}
+                      {alarmOn
+                        ? 'Siren running: click to silence'
+                        : soundEnabled
+                          ? 'Plays automatically on an integrity problem'
+                          : 'Muted: no automatic siren (turn sound on in the control bar)'}
                     </p>
                   </div>
                 </div>
@@ -349,9 +338,11 @@ export const NotificationPanel: React.FC = () => {
                       Browser Push Notifications
                     </p>
                     <p className="text-[10px] text-white/50">
-                      {fcmToken
-                        ? `Registered: ${tokenShort}`
-                        : 'Enable to receive breach alerts'}
+                      {!firebaseReady
+                        ? 'Firebase not configured (see frontend/.env.example)'
+                        : fcmToken
+                          ? `Token: ${tokenShort}`
+                          : 'Enable to receive breach alerts'}
                     </p>
                   </div>
                 </div>
@@ -359,6 +350,7 @@ export const NotificationPanel: React.FC = () => {
                   type="button"
                   onClick={handleEnableNotifications}
                   disabled={
+                    !firebaseReady ||
                     registerState === 'loading' ||
                     permState === 'denied' ||
                     registerState === 'success'
@@ -407,8 +399,8 @@ export const NotificationPanel: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleTestAlert}
-                    disabled={isSendingTest || !isBackendConnected}
-                    title={!isBackendConnected ? 'Backend offline' : 'Send test push'}
+                    disabled={isSendingTest || !canRegister}
+                    title={!canRegister ? 'Needs a live backend and operator sign-in' : 'Send test push'}
                     className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-heading font-bold uppercase tracking-wider border transition-all bg-amber-500/10 border-amber-500/30 text-amber-400 hover:bg-amber-500/20 disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     {isSendingTest ? (
@@ -438,9 +430,9 @@ export const NotificationPanel: React.FC = () => {
 
               {/* ── How it works note ── */}
               <div className="text-[10px] font-mono text-white/30 leading-relaxed pt-1 border-t border-white/5">
-                Alarm triggers automatically when a tampered or missing window is detected.
-                Push notifications are dispatched via Firebase Cloud Messaging through the
-                Flask backend — they will arrive even when the browser is closed.
+                The backend sends breach alerts through Firebase Cloud Messaging to registered
+                devices when it detects a tampered or missing window. The siren only plays here
+                when sound is turned on.
               </div>
             </div>
           </motion.div>

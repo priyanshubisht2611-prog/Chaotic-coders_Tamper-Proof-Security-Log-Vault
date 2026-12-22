@@ -275,8 +275,9 @@ export const Hero: React.FC<HeroProps> = ({
               transition={{ duration: 0.5, delay: 0.5 }}
               className="mt-4 text-base sm:text-lg text-vault-muted max-w-2xl font-normal leading-relaxed"
             >
-              Deterministic cryptographic verification for time-bucketed event streams. Independent
-              hashes per window guarantee instant anomaly detection without chaining dependencies.
+              Security logs are sealed in time windows. Each window&apos;s SHA-256 hash also covers the
+              previous window&apos;s hash, forming a chain, and the hashes are anchored on a blockchain in
+              Merkle batches, so any later edit or deletion shows up on verification.
             </motion.p>
 
             <motion.div
