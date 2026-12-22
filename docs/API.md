@@ -112,7 +112,9 @@ Changes one log line inside that window. It never deletes files.
 "expires_at", "status": "PENDING"|"APPROVED"|"REJECTED"|"EXPIRED", "decided_by", "decided_at"}`
 
 `reset_demo` archives the whole data folder to `data/archive/<timestamp>/` and starts fresh.
-Evidence is never deleted.
+Evidence is never deleted. Window ids and the hash chain continue across the reset (the
+first new window links to the archived run's last window hash), so new windows are
+anchored as the next batch on the same contract.
 
 ### GET /api/audit?limit=N
 `limit` is clamped to 1..500 (default 100). Entries are newest first:
@@ -158,4 +160,5 @@ Only windows that actually uploaded are marked as synced.
 - `live_demo.tamper_window(window_id=None) -> {"window_id", "line_index"}` — raises
   `ValueError` if nothing can be tampered.
 - `live_demo.archive_and_reset() -> {"archived_to": path}` — moves the data folder
-  contents into `config.ARCHIVE_DIR/<timestamp>/` and resets `hash_state.json`.
+  contents into `config.ARCHIVE_DIR/<timestamp>/`, resets `hash_state.json` and
+  appends the run (id range, archive folder, `last_window_hash`) to `archived_runs.json`.

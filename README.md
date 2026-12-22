@@ -37,8 +37,9 @@ It detects tampering; it does not prevent it, and it does not encrypt the logs.
    (`backend/vault_hash.py`). The JSON encoding makes line boundaries
    unambiguous, each line is hashed as its original bytes without the line
    ending, and the first window starts
-   from an all-zero genesis hash. The record (id, line count, hashes, times) is
-   appended to `hash_chain.json`.
+   from an all-zero genesis hash (after a `reset_demo`, the first new window links
+   to the last window hash of the archived run instead, so the chain continues).
+   The record (id, line count, hashes, times) is appended to `hash_chain.json`.
 3. **Merkle batch on LogVault.** After sealing, all windows that are not on chain
    yet are anchored as one batch: the contract receives the window hashes,
    recomputes the Merkle root itself (leaf = `keccak256(keccak256(abi.encode(windowId, windowHash)))`,
@@ -227,7 +228,9 @@ With `bash scripts/dev.sh` running and the two admin keys created:
    The request appears under **Dual custody approvals**; the server refuses to let
    alice approve her own request (HTTP 409). Sign out, sign in with bob's key and click
    **Approve & run**. The vault files move to `data/dev/archive/<timestamp>/` and
-   the window list starts empty. See the known issue below about anchoring after a reset.
+   the window list starts empty. The next windows continue the window ids and the
+   hash chain of the archived run, so they are anchored as the next batch on the
+   same contract and turn `INTACT`.
 7. **Audit trail:** the **Audit trail** panel lists the actions above and whether
    the trail's own hash chain is intact (`GET /api/audit/verify`).
 
@@ -309,14 +312,16 @@ cd frontend && npm run build && npm run lint && npx vitest run
   (`server.host: true` in `frontend/vite.config.ts`), which exposes the dashboard
   and every `/api` route to your network. `backend/start_tunnel.py` can publish
   the API through a Cloudflare quick tunnel (refuses without API keys or with debug on, needs `--yes`).
-- **Known issue: anchoring after `reset_demo`.** After an approved reset on the
-  same contract, new windows continue the old ids but start from the genesis
-  hash, and `anchor_pending` refuses them ("does not link to the previous window
-  hash"), so they stay `PENDING_ANCHOR`. Observed on 2026-12-22; it needs a code
-  fix in the backend. Workaround for demos: stop `dev.sh`, also stop any Hardhat
-  node you started yourself on port 8545 (`dev.sh` reuses a running node and then
-  keeps `data/dev` and its deployment), and start `dev.sh` again: it then starts a
-  new chain and moves the old `data/dev` aside.
+- **Resets and anchoring.** The contract's window sequence is append-only and
+  contiguous, so a `reset_demo` does not restart it: new windows continue the
+  ids, and the first one links to the archived run's last window hash (recorded
+  as `last_window_hash` in `archived_runs.json`; it is the anchored
+  `lastWindowHash` when that run was anchored). Windows of the archived run that
+  were never anchored are anchored first, from their archive folder, in the same
+  batch as the new ones. A vault reset by a version before this fix (2026-12-22;
+  its `archived_runs.json` entries have no `last_window_hash`) started the new run
+  from the genesis hash; that run cannot be anchored on the same contract, so
+  start such a demo over on a new chain and data folder.
 - **Windows are defined by sealing time,** not by the timestamps inside the log
   lines.
 - **The JSON export is unsigned**; it is a snapshot of the dashboard, not proof.

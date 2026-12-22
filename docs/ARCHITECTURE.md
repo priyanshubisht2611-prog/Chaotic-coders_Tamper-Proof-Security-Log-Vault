@@ -41,7 +41,8 @@ Every read-modify-write goes through `state_io`: atomic writes (temp file +
   `sha256(canonical JSON {"v": 2, "prev": <hex>, "lines": [...]})`; lines are split
   on `\n` only, one line ending is removed, the original bytes are kept
   (`surrogateescape`). v1 (`sha256(prev + "".join(stripped lines))`) is kept only to
-  verify old chains. Genesis previous hash: 64 zeros.
+  verify old chains. Genesis previous hash: 64 zeros (only the first window of a
+  vault that was never reset uses it; see the sealer below).
 
 ### Sealer: `hash_windows.py`
 
@@ -50,9 +51,13 @@ Takes the complete lines appended since the last window and appends a record
 window_hash, hash_version: 2}` to `hash_chain.json`. The chain file is the source
 of truth (lines already sealed = sum of `num_lines`); `hash_state.json` is a cache
 that is repaired from it. Window ids are never reused, also not after a reset
-(`archived_runs.json` records each archived run's id range). After each seal it
+(`archived_runs.json` records each archived run's id range), and the hash chain
+does not restart: the first window after a reset links to the archived run's last
+window hash (`last_window_hash` in `archived_runs.json`), because the contract's
+sequence is append-only and contiguous. After each seal it
 calls `chain_client.get_client()` and, if a chain is available, anchors all pending
-windows. `--once` seals once and exits, `--no-anchor` skips anchoring.
+windows, starting with any windows of archived runs that were never anchored
+(`hash_windows.chain_for_anchoring`). `--once` seals once and exits, `--no-anchor` skips anchoring.
 
 ### Contract: `blockchain/contracts/LogVault.sol`
 
@@ -90,7 +95,9 @@ known-answer Merkle vectors shared with the Python tests.
 `get_report()` returns the `/api/status` body. Under the chain lock it reads the
 chain, the logs and `archived_runs.json`, recomputes every window from the
 current lines (windows are consecutive slices of `logs.txt`), checks the chain
-structure (genesis at the first id, consecutive ids, `previous_hash` links) and,
+structure (the first window at the expected id, linked to the genesis hash or,
+after a reset, to the archived run's last window hash; consecutive ids;
+`previous_hash` links) and,
 with a chain client, compares each window with its anchor:
 `INTACT`, `TAMPERED` (logs changed, or the local seal differs from the anchor),
 `MISSING` (anchored but the record or lines are gone), `PENDING_ANCHOR`. Without
@@ -124,7 +131,8 @@ An operator or admin requests an action (`reset_demo`, `purge_archive`,
 requests answer 409. Identities come from the authenticated key, never from the
 request body. `reset_demo` calls `live_demo.archive_and_reset()`, which moves the
 vault files to `archive/<UTC timestamp>/` (keys, audit trail, approvals, push
-tokens, deployment and `archived_runs.json` stay). `purge_archive` is the only
+tokens, deployment and `archived_runs.json` stay) and records the run's id range
+and last window hash in `archived_runs.json`. `purge_archive` is the only
 code path that deletes archived evidence. `rotate_keys` only revokes; the owner
 makes a new key with `manage_keys.py rotate`. Every decision is audited.
 

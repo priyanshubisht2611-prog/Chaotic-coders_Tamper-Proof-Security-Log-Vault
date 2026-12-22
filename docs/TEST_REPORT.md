@@ -78,16 +78,32 @@ request to the machine's LAN address on port 3000 got no connection, and windows
 every service and freed ports 8545, 5000 and 3000. `dev.ps1 -StopAfterSeconds 40`
 exited 0, with Vite on 127.0.0.1:3000, and left no process behind.
 
-## Issue found
+## Issue found and fixed: anchoring after `reset_demo`
 
 After an approved `reset_demo` on the same contract, the next windows (ids 3 and
 4 in the run above) stayed `PENDING_ANCHOR`: `hash_windows.py` logged "Refusing to
 anchor: window 3 does not link to the previous window hash". The fresh vault's
-first window starts from the genesis hash, while `anchor_pending` requires it to
-link to the last anchored hash. This needs a backend fix; until then, restart the
-demo stack on a new chain after a reset: stop `dev.sh` and any Hardhat node you
-started yourself (`dev.sh` reuses a running node and keeps its deployment), then
-start `dev.sh` again.
+first window started from the genesis hash, while `anchor_pending` requires it to
+link to the last anchored hash.
+
+Fix: `archive_and_reset()` records the archived run's last window hash
+(`last_window_hash` in `archived_runs.json`; the on-chain `lastWindowHash` when the
+run was fully anchored), the sealer uses it as `previous_hash` of the first new
+window, the offline verifier expects exactly that link (a never-reset vault still
+starts from genesis), and anchoring first includes archived windows that were never
+anchored. Re-checked on 2026-12-22 on a Hardhat node on port 8731 with a temporary
+data folder:
+
+- `deploy.py`; two rounds of appending a line and `hash_windows.py --once`
+  (windows 0 and 1 anchored as batches 0 and 1); `archive_and_reset()`; two rounds
+  with `--no-anchor` (windows 2 and 3, window 2's `previous_hash` = window 1's hash);
+  `anchor_to_chain.py` anchored windows 2..3 as batch 2; `verify.py` reported
+  2 INTACT, exit code 0.
+- `backend/tests/test_chain_reset_integration.py` (real node): the same flow through
+  `hash_windows.anchor_new_windows()` (windows 2..3 as batch 1, status 2 INTACT),
+  and an archived run that was never anchored: `anchor_to_chain.py` anchored windows
+  0..3 as one batch, status 2 INTACT, and a further reset continued with window 4
+  as the next batch. Both tests fail on the code before the fix.
 
 ## Not covered
 
