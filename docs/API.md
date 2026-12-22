@@ -114,7 +114,10 @@ Changes one log line inside that window. It never deletes files.
 `reset_demo` archives the whole data folder to `data/archive/<timestamp>/` and starts fresh.
 Evidence is never deleted. Window ids and the hash chain continue across the reset (the
 first new window links to the archived run's last window hash), so new windows are
-anchored as the next batch on the same contract.
+anchored as the next batch on the same contract. Anchored windows of the archived run
+are still verified from the archive folder: `INTACT` ones leave `/api/status`, any other
+(e.g. a window tampered with before the reset) stays in it with a reason starting
+"Archived in".
 
 ### GET /api/audit?limit=N
 `limit` is clamped to 1..500 (default 100). Entries are newest first:

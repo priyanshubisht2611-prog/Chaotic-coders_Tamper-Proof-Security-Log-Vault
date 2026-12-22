@@ -115,8 +115,10 @@ with a chain client, compares each window with its anchor:
 `MISSING` (anchored but the record or lines are gone), `PENDING_ANCHOR`. Without
 a chain, a match with the local seal is `PENDING_ANCHOR`, never `INTACT`. A
 malformed record is `TAMPERED` on its own. Anchored windows of archived runs are
-re-checked against their archive folder and reported only if they changed after
-the reset. `backend/verify.py` prints the same report and exits 1 on `TAMPERED`,
+re-checked against their archive folder and left out only while they are
+`INTACT` there; tampered or missing archived windows are always reported
+(`archived_runs.json` is in the data folder, so it cannot be allowed to excuse
+anything). `backend/verify.py` prints the same report and exits 1 on `TAMPERED`,
 `MISSING` or unreadable state.
 
 ### API: `backend/dashboard_app.py`

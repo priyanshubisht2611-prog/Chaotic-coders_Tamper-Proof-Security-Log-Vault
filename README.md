@@ -231,10 +231,13 @@ With `bash scripts/dev.sh` running and the two admin keys created:
 6. **Dual-custody reset:** signed in as alice, click **Request Reset** and confirm.
    The request appears under **Dual custody approvals**; the server refuses to let
    alice approve her own request (HTTP 409). Sign out, sign in with bob's key and click
-   **Approve & run**. The vault files move to `data/dev/archive/<timestamp>/` and
-   the window list starts empty. The next windows continue the window ids and the
-   hash chain of the archived run, so they are anchored as the next batch on the
-   same contract and turn `INTACT`.
+   **Approve & run**. The vault files move to `data/dev/archive/<timestamp>/`.
+   Archived windows that are still `INTACT` leave the list; the window you
+   tampered with in step 3 stays `TAMPERED` (reason "Archived in …"), because a
+   reset must never hide tampering that the chain can prove. The next windows
+   continue the window ids and the hash chain of the archived run, so they are
+   anchored as the next batch on the same contract and turn `INTACT`. For a demo
+   with an empty list, start over with a new Hardhat node and data folder.
 7. **Audit trail:** the **Audit trail** panel lists the actions above and whether
    the trail's own hash chain is intact (`GET /api/audit/verify`).
 
@@ -325,7 +328,10 @@ cd frontend && npm run build && npm run lint && npx vitest run
   batch as the new ones. A vault reset by a version before this fix (2026-12-22;
   its `archived_runs.json` entries have no `last_window_hash`) started the new run
   from the genesis hash; that run cannot be anchored on the same contract, so
-  start such a demo over on a new chain and data folder.
+  start such a demo over on a new chain and data folder. A reset never hides
+  anything the chain can prove: anchored windows of an archived run are verified
+  from the archive folder, and any that is not `INTACT` there keeps being
+  reported.
 - **Windows are defined by sealing time,** not by the timestamps inside the log
   lines.
 - **The JSON export is unsigned**; it is a snapshot of the dashboard, not proof.

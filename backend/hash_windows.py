@@ -74,7 +74,7 @@ def _is_hash(value):
 
 def load_archived_runs():
     """[{"first_window_id", "next_window_id", "archived_to", "archived_at",
-    "last_window_hash", "known_problems"}, ...]: the window id range
+    "last_window_hash"}, ...]: the window id range
     [first, next) used by each archived vault run, the archive folder (relative
     to DATA_DIR) that holds its evidence, and the hash the next run links to.
     Runs archived before "last_window_hash" was recorded do not have it."""

@@ -220,9 +220,10 @@ def archive_and_reset():
     with anchors that are already on the blockchain. The hash chain does not
     restart either: the run's last window hash is recorded too
     ("last_window_hash") and the first new window links to it instead of to
-    the genesis hash, so the new windows can be anchored as the next batch. The windows that were
-    already TAMPERED/MISSING are recorded too, so the fresh vault does not keep
-    reporting them, while any later change to the archive is still caught.
+    the genesis hash, so the new windows can be anchored as the next batch.
+    Archived windows that are anchored keep being verified from the archive
+    folder: a window that is not INTACT there (e.g. the one attacked in a demo)
+    stays in the report, because a reset must never hide tampering.
     Evidence is moved, never deleted. Returns {"archived_to": path}."""
     config.ensure_data_dir()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -233,10 +234,6 @@ def archive_and_reset():
         suffix += 1
     os.makedirs(target)
     after_anchors, anchored_last_hash = _anchored_tip()   # network calls: done before taking the locks
-    # Problems the admins archive knowingly (e.g. the windows attacked in a demo).
-    # Archived windows are still re-verified later; only a CHANGE is reported.
-    known_problems = {str(w["window_id"]): w["status"] for w in vc.get_report()["windows"]
-                      if w["status"] in (vc.TAMPERED, vc.MISSING)}
 
     # Same lock order everywhere that needs both: chain first, then log.
     with state_io.locked(CHAIN_FILE), state_io.locked(LOG_FILE):
@@ -257,7 +254,6 @@ def archive_and_reset():
             "next_window_id": next_id,
             "archived_to": os.path.relpath(target, config.DATA_DIR).replace(os.sep, "/"),
             "archived_at": hash_windows.utc_now_iso(),
-            "known_problems": known_problems,
             "last_window_hash": _run_end_hash(old_chain, runs, next_id, after_anchors, anchored_last_hash),
         })
         state_io.write_json(hash_windows.ARCHIVED_RUNS_FILE, runs)
@@ -364,7 +360,9 @@ def main():
         print("  - Each window's hash was anchored on the blockchain.")
     else:
         print("  - Windows were NOT anchored on a blockchain (it was not available).")
-    print("  - Baseline: " + ", ".join(f"window {i} {w['status']}" for i, w in sorted(baseline.items())))
+    # Only this run's windows: windows of earlier (archived) runs that were
+    # attacked before stay in the report on purpose and are listed above.
+    print("  - Baseline: " + ", ".join(f"window {i} {baseline[i]['status']}" for i in sealed_ids if i in baseline))
 
     edited = after_edit.get(first_id)
     if edited and edited["status"] == vc.TAMPERED:

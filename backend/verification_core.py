@@ -19,7 +19,8 @@ How a window is judged (see the status table in docs/API.md):
    must link to the one before it.
 4. A malformed record is TAMPERED on its own; the other windows are still judged.
 5. Anchored windows of an archived run (archive_and_reset) are re-verified
-   against their archive folder instead of being reported MISSING.
+   against their archive folder: left out of the report only while they are
+   still INTACT there, otherwise reported (see _archived_rows).
 
 get_report() is deliberately fast: it never calls the LLM explainer.
 """
@@ -277,13 +278,14 @@ def _archived_rows(runs, archived_ids, checks):
 
     Their anchors stay on-chain forever, so instead of calling them MISSING we
     re-verify them against the evidence in their archive folder. An archived
-    window is left out of the report when it still matches its anchor, or when
-    it is in the same state it was archived in ("known_problems": e.g. the
-    window attacked in a demo before the reset). Anything that changed after
-    the reset is reported, so the archive cannot be tampered with unseen."""
-    known = {}
-    for run in runs:
-        known.update(run.get("known_problems") or {})
+    window is left out of the report ONLY when its archived lines and seal
+    still match its anchor. Every other archived window (tampered before or
+    after the reset, record or folder gone) is reported, every time.
+
+    Why no exceptions: archived_runs.json lives in the data folder, which an
+    attacker may be able to edit. If it could also say "this window was
+    already broken, do not report it", a forged entry could silence any
+    anchored window. Hiding a window needs its real, intact evidence instead."""
     rows = []
     for index, run in enumerate(runs):
         ids = [wid for wid in archived_ids
@@ -315,7 +317,7 @@ def _archived_rows(runs, archived_ids, checks):
             else:
                 row = _judge_against_anchor(w, anchored_hash, result.get("batch_id"))
                 row["reason"] = f"{label}: {row['reason']}"
-            if row["status"] != INTACT and row["status"] != known.get(str(wid)):
+            if row["status"] != INTACT:
                 rows.append(row)
     return rows
 

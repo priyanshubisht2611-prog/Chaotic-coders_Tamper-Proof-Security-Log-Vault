@@ -289,8 +289,8 @@ def test_reset_after_anchoring_links_to_the_anchored_last_hash(vault):
     seal(vault, "n4")
     assert vault.hash_windows.anchor_new_windows() == "anchored windows [3, 4] in batch 1"
     assert fake.batches[-1]["first_window_id"] == 3
-    # Window 2 was MISSING when archived (known problem); everything else is INTACT.
-    assert vault.statuses() == [(3, "INTACT"), (4, "INTACT")]
+    # Window 2's record was deleted before the reset: it stays MISSING.
+    assert vault.statuses() == [(2, "MISSING"), (3, "INTACT"), (4, "INTACT")]
 
 
 def test_reset_of_a_run_that_was_never_anchored(vault):
@@ -550,20 +550,40 @@ def test_sealing_while_logs_are_written_seals_every_line_once(vault):
     assert all(s == "PENDING_ANCHOR" for _, s in vault.statuses())
 
 
-def test_problems_known_at_reset_are_not_reported_again_but_changes_are(vault):
+def test_a_reset_never_hides_tampered_or_missing_archived_windows(vault):
+    """Problems that existed at the reset stay in the report, and so does any
+    later change to the archive. (Review finding: archived_runs.json used to
+    list "known problems" that were silenced, and a forged entry with a
+    non-existent archive folder silenced every MISSING window.)"""
     fake = vault.use_chain()
     for w in range(3):
         seal(vault, f"w{w} a", f"w{w} b")
     fake.anchor_pending(read_chain(vault))
     vault.live_demo.tamper_window(1)                       # a demo attack before the reset
     archived = vault.live_demo.archive_and_reset()["archived_to"]
-    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
-    assert runs[0]["known_problems"] == {"1": "TAMPERED"}
-    assert vault.statuses() == []                          # a fresh start
+    assert "known_problems" not in state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)[0]
+    assert vault.statuses() == [(1, "TAMPERED")]
+    assert "Archived in archive/" in vault.verification_core.get_report()["windows"][0]["reason"]
 
     chain = state_io.read_json(os.path.join(archived, "hash_chain.json"))
     state_io.write_json(os.path.join(archived, "hash_chain.json"), chain[:1])   # erase 1 and 2
     assert vault.statuses() == [(1, "MISSING"), (2, "MISSING")]
+
+
+def test_a_forged_archived_run_cannot_silence_missing_windows(vault):
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w}")
+    fake.anchor_pending(read_chain(vault))
+    state_io.write_json(vault.config.CHAIN_FILE, [])        # the attacker deletes the evidence
+    with open(vault.config.LOG_FILE, "w"):
+        pass
+    state_io.write_json(vault.hash_windows.ARCHIVED_RUNS_FILE, [{
+        "first_window_id": 0, "next_window_id": 3, "archived_to": "archive/does-not-exist",
+        "known_problems": {"0": "MISSING", "1": "MISSING", "2": "MISSING"},
+        "last_window_hash": fake.batches[-1]["last_window_hash"]}])
+    assert vault.statuses() == [(0, "MISSING"), (1, "MISSING"), (2, "MISSING")]
+    assert vault.verify.main() == 1
 
 
 def test_corrupt_archived_runs_file_is_reported_not_raised(vault):
