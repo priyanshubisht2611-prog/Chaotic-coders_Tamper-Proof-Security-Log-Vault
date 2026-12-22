@@ -314,7 +314,12 @@ def _archived_rows(runs, archived_ids, checks):
             anchored_hash = _anchor_of(result, None)
             w = by_id.get(wid)
             if w is None:
-                why = f"the archive is unreadable: {unreadable}" if unreadable else "its record is not in the archive"
+                if not os.path.isdir(folder):
+                    why = "its archive folder is gone (purged or deleted)"
+                elif unreadable:
+                    why = f"the archive is unreadable: {unreadable}"
+                else:
+                    why = "its record is not in the archive"
                 row = _row(None, MISSING, f"{label}: anchored on-chain, but {why}",
                            None, anchored_hash, result.get("batch_id"), window_id=wid)
             else:

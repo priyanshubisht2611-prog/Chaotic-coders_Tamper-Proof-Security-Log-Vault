@@ -5,7 +5,9 @@ hash-state-desync-after-reset, json-state-race-conditions, simulate-attack-wipes
 """
 import os
 import re
+import shutil
 import threading
+import time
 
 import pytest
 
@@ -623,3 +625,45 @@ def test_reset_does_not_reuse_the_id_of_a_deleted_newest_record(vault):
     vault.live_demo.attack_delete_window(2)
     vault.live_demo.archive_and_reset()
     assert seal(vault, "new")["window_id"] == 3
+
+
+# ---- purge_archive and archived evidence --------------------------------------------
+
+def _age(path, days=40):
+    long_ago = time.time() - days * 86400
+    os.utime(path, (long_ago, long_ago))
+
+
+def test_purge_keeps_unanchored_archives_and_purged_anchors_stay_missing(vault):
+    import dual_custody
+    seal(vault, "run1 w0")                                  # offline: never anchored
+    run1 = vault.live_demo.archive_and_reset()["archived_to"]
+    fake = vault.use_chain()
+    seal(vault, "run2 w1")
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [0, 1] in batch 0"
+    run2 = vault.live_demo.archive_and_reset()["archived_to"]
+    seal(vault, "run3 w2")                                  # not anchored yet
+    run3 = vault.live_demo.archive_and_reset()["archived_to"]
+    for folder in (run1, run2, run3):
+        _age(folder)
+
+    result = dual_custody._purge_archive({"older_than_days": 30})
+    assert result["purged"] == sorted(os.path.basename(f) for f in (run1, run2))
+    assert result["kept_unanchored"] == [os.path.basename(run3)]
+    report = vault.verification_core.get_report()
+    assert [(w["window_id"], w["status"]) for w in report["windows"]] == [(0, "MISSING"), (1, "MISSING")]
+    assert "archive folder is gone (purged or deleted)" in report["windows"][0]["reason"]
+
+    seal(vault, "run4 w3")
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [2, 3] in batch 1"
+    assert sorted(fake.anchors) == [0, 1, 2, 3]
+
+
+def test_anchoring_names_a_missing_archive_folder(vault):
+    seal(vault, "run1 w0")                                  # offline: never anchored
+    archived = vault.live_demo.archive_and_reset()["archived_to"]
+    shutil.rmtree(archived)
+    seal(vault, "run2 w1")
+    vault.use_chain()
+    message = vault.hash_windows.anchor_new_windows()
+    assert "windows 0..0 were never anchored" in message and "missing or unreadable" in message

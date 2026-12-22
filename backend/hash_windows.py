@@ -119,20 +119,27 @@ def archived_runs_to_anchor(next_window_id, runs=None):
     """Archived runs that still have windows the contract has not anchored
     (ids >= next_window_id), oldest first, as
     [{"run": run, "folder": absolute archive folder, "chain": its hash_chain.json}].
-    A run whose archive cannot be read is left out; anchoring then stops at the
-    gap (chain_client refuses non-contiguous windows) instead of skipping it."""
+    Raises ValueError naming the folder if such a run's archive is gone or
+    unreadable: those windows can then never be anchored, and nothing after
+    them either (the contract only takes window ids in order)."""
     runs = load_archived_runs() if runs is None else runs
     out = []
     for run in sorted(runs, key=lambda r: r["first_window_id"]):
-        if run["next_window_id"] <= next_window_id:
+        if run["next_window_id"] <= max(next_window_id, run["first_window_id"]):
             continue
         folder = os.path.join(config.DATA_DIR, run["archived_to"])
         try:
+            if not os.path.isdir(folder):
+                raise OSError("the folder does not exist")
             chain = state_io.read_json(os.path.join(folder, "hash_chain.json"), default=[])
-        except (OSError, ValueError):
-            continue
-        if isinstance(chain, list):
-            out.append({"run": run, "folder": folder, "chain": chain})
+            if not isinstance(chain, list):
+                raise ValueError("hash_chain.json is not a list")
+        except (OSError, ValueError) as e:
+            raise ValueError(
+                f"windows {max(next_window_id, run['first_window_id'])}..{run['next_window_id'] - 1} were never "
+                f"anchored and must be anchored from their archive {run['archived_to']}, which is missing or "
+                f"unreadable ({e}). Restore that folder; until then nothing newer can be anchored.") from None
+        out.append({"run": run, "folder": folder, "chain": chain})
     return out
 
 

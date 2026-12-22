@@ -150,7 +150,10 @@ request body. `reset_demo` calls `live_demo.archive_and_reset()`, which moves th
 vault files to `archive/<UTC timestamp>/` (keys, audit trail, approvals, push
 tokens, deployment and `archived_runs.json` stay) and records the run's id range
 and last window hash in `archived_runs.json`. `purge_archive` is the only
-code path that deletes archived evidence. `rotate_keys` only revokes; the owner
+code path that deletes archived evidence. It keeps archive folders whose windows
+are not all anchored yet (they are needed to anchor them; a missing one makes
+anchoring stop with an error naming the folder), and anchored windows of a
+purged folder are reported `MISSING` ("archive folder is gone") from then on. `rotate_keys` only revokes; the owner
 makes a new key with `manage_keys.py rotate`. Every decision is audited.
 
 ### Audit trail: `audit_trail.py`

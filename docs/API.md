@@ -115,6 +115,11 @@ Changes one log line inside that window. It never deletes files.
 `Approval = {"approval_id", "action", "details", "requested_by", "requested_at",
 "expires_at", "status": "PENDING"|"APPROVED"|"REJECTED"|"EXPIRED", "decided_by", "decided_at"}`
 
+`purge_archive` (details `{"older_than_days": N}`, default 30, N >= 1) deletes archive
+folders older than N days. Result: `{"purged": [folder, ...], "kept_unanchored": [folder, ...],
+"older_than_days": N}`; a folder whose windows are not all anchored yet is kept. Anchored
+windows of a purged folder are reported `MISSING` from then on; that is deliberate.
+
 `reset_demo` archives the whole data folder to `data/archive/<timestamp>/` and starts fresh.
 Evidence is never deleted. Window ids and the hash chain continue across the reset (the
 first new window links to the archived run's last window hash), so new windows are

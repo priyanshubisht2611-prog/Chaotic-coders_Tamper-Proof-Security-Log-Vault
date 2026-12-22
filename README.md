@@ -77,7 +77,9 @@ and a match is reported as `PENDING_ANCHOR`, never `INTACT`.
 - Dual custody: `reset_demo`, `purge_archive` and `rotate_keys` run only after a
   different admin approves the request; approvals expire (default 15 minutes).
   `reset_demo` moves the data to `archive/<timestamp>/`; evidence is never deleted
-  by a reset.
+  by a reset. `purge_archive` deletes old archive folders, but keeps any whose
+  windows are not all anchored yet; anchored windows of a purged folder are
+  reported `MISSING` from then on (deleting anchored evidence is never silent).
 - Hash-chained audit trail of API actions (`/api/audit`, `/api/audit/verify`).
 - Rule-based user risk scores and sliding-window detection of brute force,
   password spray and credential stuffing (`/api/user-scores`).

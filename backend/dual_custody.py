@@ -46,21 +46,41 @@ def _reset_demo(details):
     return live_demo.archive_and_reset()
 
 
+def _folders_with_unanchored_windows():
+    """Archive folders (normalised absolute paths) of archived runs that hold
+    windows the contract has not anchored yet. Their records are needed to
+    anchor them; without them anchoring would stop at the gap for good."""
+    import hash_windows   # imported here, like live_demo above
+    client, _ = chain_client.get_client()
+    anchored_until = client.next_window_id() if client is not None else 0
+    return {os.path.normpath(os.path.join(config.DATA_DIR, run["archived_to"]))
+            for run in hash_windows.load_archived_runs()
+            if run["next_window_id"] > max(anchored_until, run["first_window_id"])}
+
+
 def _purge_archive(details):
     """Delete archived snapshots older than `older_than_days` (default 30).
-    This is the only way evidence is ever deleted, hence dual custody."""
+    This is the only way evidence is ever deleted, hence dual custody.
+
+    A snapshot whose windows are not all anchored yet is kept ("kept_unanchored").
+    Anchored windows of a purged snapshot are reported MISSING from then on:
+    deleting anchored evidence can never be silent, not even with approval."""
     _check_purge_archive(details)
     days = details.get("older_than_days", 30)
     cutoff = time.time() - days * 86400
     archive = config.ARCHIVE_DIR
-    purged = []
+    purged, kept = [], []
     if os.path.isdir(archive):
+        unanchored = _folders_with_unanchored_windows()
         for name in sorted(os.listdir(archive)):
             path = os.path.join(archive, name)
             if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                if os.path.normpath(path) in unanchored:
+                    kept.append(name)
+                    continue
                 shutil.rmtree(path)
                 purged.append(name)
-    return {"purged": purged, "older_than_days": days}
+    return {"purged": purged, "kept_unanchored": kept, "older_than_days": days}
 
 
 def _rotate_keys(details):
