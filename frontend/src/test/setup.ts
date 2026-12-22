@@ -6,3 +6,18 @@
 if (typeof window !== 'undefined') {
   window.scrollTo = () => {};
 }
+
+// jsdom has no matchMedia either; components use it for prefers-reduced-motion.
+if (typeof window !== 'undefined' && !window.matchMedia) {
+  window.matchMedia = (query: string) =>
+    ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }) as MediaQueryList;
+}

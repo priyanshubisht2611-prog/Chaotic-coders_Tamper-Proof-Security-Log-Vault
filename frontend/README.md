@@ -1,132 +1,153 @@
-# Sentinel Vault - Frontend Application
+# Sentinel Vault - Frontend
 
-> **Production-Grade Tamper-Proof Security Log Auditing & Forensic Ledger Interface**
+React dashboard for the Sentinel Vault tamper-evident security log vault.
 
-The **Sentinel Vault** frontend provides a cyberpunk-themed, real-time security operations interface for auditing immutable log streams. It allows security analysts and auditors to trace cryptographic hash checkpoints, execute laser scan integrity verifications, simulate adversary tampering attacks, inspect low-level record payloads, and export digitally signed audit manifests.
+The backend cuts security logs into time windows. Each window is sealed with a
+SHA-256 hash that also covers the previous window's hash, so the windows form a
+chain, and the sealed hashes are anchored on a blockchain in Merkle batches.
+This dashboard shows what the backend reports for every window (see
+`../docs/API.md`, the contract between frontend and backend):
 
----
+| Status | Meaning |
+|---|---|
+| `INTACT` | recomputed hash equals the reference (the on-chain anchor if anchored, else the local seal) |
+| `TAMPERED` | recomputed hash differs from the reference, or the seal differs from the anchor |
+| `MISSING` | anchored on-chain, but the local record or its log lines are gone |
+| `PENDING_ANCHOR` | matches its local seal, not anchored on-chain yet (or the chain is offline) |
 
-## 🚀 Key Features
+The window length comes from the backend (`window_seconds`; 1 hour by default,
+`SENTINEL_WINDOW_SECONDS=30` for quick demos). The number of windows is whatever
+the backend has sealed.
 
-- **Chronological 1-Hour Interval Timeline**: 12 discrete audit windows representing hourly checkpoints with status indicators (`INTACT`, `TAMPERED`, `MISSING`, `VERIFYING`).
-- **Cryptographic Traceability**: Instant diff between anchored checkpoint root hashes and recomputed stream hashes to highlight exact payload alterations.
-- **Cyber Laser Scan Beam**: Real-time canvas laser scan animation traversing audit intervals sequentially during integrity audits.
-- **Adversary Attack Simulation**: Interactive cyberattack sequence with villain glitch video overlay, audio-visual feedback, and automatic anomaly flags.
-- **Deep Forensic Drawer**: 3-column arrow-key navigable drawer detailing interval metadata, record timestamps, payload payloads, and discrepancy root causes.
-- **Audit Proof Manifest Export**: Generates and downloads structured cryptographic ledger JSON proofs for compliance and offline verification.
-- **Production Resilience**: Wrapped in a custom `ErrorBoundary` with fallback recovery mechanisms and smooth responsive layout.
+## Live mode and demo data
 
----
+On start-up the app calls `GET /api/status`.
 
-## 🏗️ Architecture & Directory Layout
+- **Live backend**: everything shown comes from the API. After any action the
+  app re-reads `/api/status` instead of changing windows in the browser.
+- **Demo data**: if the backend is unreachable the app uses sample data in the
+  browser (`src/data/mockLogs.ts`), clearly labelled "Demo data". Its hashes are
+  a real v2 hash chain made by `scripts/generate_mock_chain.py` with
+  `backend/vault_hash.py`. The "Demo data · retry" chip tries to connect again.
 
-The application adheres to a modular, feature-driven architecture:
+## Signing in (API keys)
+
+No API key is built into the app. Reading `/api/status` is public; everything
+else needs a key from an admin (`python backend/manage_keys.py add <name> <role>`).
+
+Click **Sign in** in the control bar and paste the key. The app checks it with
+`GET /api/session`, shows the principal and role, keeps the key in
+`sessionStorage` (this tab only) and sends it in the `X-API-Key` header.
+**Sign out** forgets it.
+
+| Role | Can do in the dashboard |
+|---|---|
+| viewer | threat detections, audit trail, approvals list, AI investigation |
+| operator | + simulate attack (backend needs `SENTINEL_DEMO_MODE=1`), request reset, cloud sync, register push device |
+| admin | + approve or reject requests made by someone else |
+
+**Reset in live mode** is dual custody: "Request Reset" files a `reset_demo`
+request; a different admin approves it in the **Approvals** panel and the
+backend archives the data folder (evidence is never deleted). There is no
+"delete window" in live mode; "Simulate Deletion" exists only for demo data.
+
+## Panels
+
+- **Window grid, timeline and details**: status, backend reason, time range,
+  sealed / recomputed / anchored hashes, Merkle batch, link to the previous
+  window's hash.
+- **AI investigation** (in the details panel): `GET /api/ai-investigate?window_id=N`;
+  shows whether a local LLM or the rule-based explainer answered.
+- **Threat detections**: user risk scores and brute force / password spray /
+  credential stuffing alerts from `GET /api/user-scores`.
+- **Approvals**: pending dual-custody requests, approve / reject.
+- **Audit trail**: latest actions from `GET /api/audit` and the result of
+  `GET /api/audit/verify` (is the audit log's own hash chain unbroken?).
+- **Alerts & siren**: browser push via Firebase (optional) and a siren.
+- **Export JSON**: downloads an *unsigned* snapshot of what the dashboard shows.
+  It is a convenience, not proof; re-verify against the hash chain and the chain.
+
+## Accessibility
+
+- Dialogs trap focus, close on Escape and return focus to the button that opened them.
+- Single-key shortcuts (V verify, A attack, D demo deletion, R reset, E export,
+  S cloud sync, C copy hash, arrows to move, Shift+R full reset) are ignored
+  while typing or in a dialog, and can be switched off with **Shortcuts on/off**.
+- The siren never plays on its own until you turn **Sound on**; **Muted** stops it.
+- `prefers-reduced-motion` turns off the heavy animations.
+
+## Setup
+
+Requires Node 20 or newer.
+
+```bash
+cd frontend
+npm ci              # exact versions from package-lock.json
+npm run dev         # http://localhost:3000, /api/* is proxied to Flask on http://127.0.0.1:5000
+```
+
+Start the backend in a second shell (see the root README) and reload the page
+for live mode. Without it the app runs on demo data.
+
+### Scripts
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Vite dev server on port 3000 |
+| `npm run build` | type check (`tsc -b`) and production build into `dist/` (emptied first); Flask serves `dist/` |
+| `npm run lint` | ESLint, zero warnings allowed |
+| `npm test` | Vitest: 102 tests in 18 files (store, API client and repository with mocked `fetch`, components in jsdom) |
+| `npm run format` | Prettier |
+
+### Environment variables (optional)
+
+Copy `.env.example` to `.env.local` (git-ignored). All variables are for
+Firebase push notifications only: `VITE_FIREBASE_API_KEY`,
+`VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`,
+`VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`,
+`VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_VAPID_KEY`. Without them push is off and
+the panel says so. `VITE_*` values end up in the public bundle, so never put a
+backend API key there.
+
+The service worker (`public/firebase-messaging-sw.js`) gets the Firebase config
+and the installed firebase SDK version injected by `tooling/swConfig.ts` at
+dev-serve and build time.
+
+## Directory layout
 
 ```
 frontend/
-├── public/
-│   └── videos/                     # Cyberpunk visual assets & poster frames
-│       ├── hero.mp4
-│       ├── hero-poster.jpg
-│       ├── villain.mp4
-│       └── villain-poster.jpg
-├── src/
-│   ├── app/                        # Application bootstrap & error boundary
-│   │   ├── App.tsx
-│   │   └── ErrorBoundary.tsx
-│   ├── data/                       # Initial ledger data & mock audit intervals
-│   │   └── mockLogs.ts
-│   ├── features/                   # Self-contained business domains
-│   │   ├── attack/                 # Attack state machine & glitch overlay
-│   │   │   ├── attackMachine.ts
-│   │   │   ├── attackMachine.test.ts
-│   │   │   ├── attackFlow.test.ts
-│   │   │   ├── AttackOverlay.tsx
-│   │   │   └── AttackToast.tsx
-│   │   ├── hero/                   # Terminal header & live status indicators
-│   │   │   └── Hero.tsx
-│   │   ├── timeline/               # 12-hour timeline, window grid & forensic drawer
-│   │   │   ├── SummaryCounters.tsx
-│   │   │   ├── TimeAxis.tsx
-│   │   │   ├── Timeline.tsx
-│   │   │   ├── TimelineSkeleton.tsx
-│   │   │   ├── WindowCard.tsx
-│   │   │   ├── WindowDetailsPanel.tsx
-│   │   │   ├── WindowGrid.tsx
-│   │   │   ├── timeline.test.ts
-│   │   │   └── windowDetailsPanel.test.ts
-│   │   └── verification/           # Control bar, laser scanner, and audit feed
-│   │       ├── ControlBar.tsx
-│   │       ├── EventFeed.tsx
-│   │       ├── ScanBeam.tsx
-│   │       ├── SimulationConfirmModal.tsx
-│   │       ├── SpiderWebCrack.tsx
-│   │       ├── enhancedFeatures.test.ts
-│   │       └── verificationFlow.test.ts
-│   ├── services/                   # Clean repository interface & mock client
-│   │   ├── logRepository.ts
-│   │   └── mockLogRepository.ts
-│   ├── shared/                     # Shared UI atoms, themes & configurations
-│   │   ├── config/videoConfig.ts
-│   │   └── ui/
-│   │       ├── BackgroundVideo.tsx
-│   │       ├── Button.tsx
-│   │       ├── CursorFollower.tsx
-│   │       └── Toast.tsx
-│   ├── store/                      # Zustand global state management
-│   │   ├── useVaultStore.ts
-│   │   └── useVaultStore.test.ts
-│   ├── types/                      # Domain interfaces & TypeScript types
-│   │   └── log.ts
-│   ├── index.css                   # Tailwind CSS styling & animations
-│   └── main.tsx                    # React DOM entrypoint
-├── index.html
-├── package.json
-├── tailwind.config.js
-├── tsconfig.json
-└── vite.config.ts
+├── public/                  favicon.svg/.ico, icon-192.png, firebase-messaging-sw.js, videos/
+├── scripts/                 generate_mock_chain.py (demo hashes), make_icons.py
+├── tooling/swConfig.ts      service worker placeholder injection (used by vite.config.ts)
+└── src/
+    ├── app/                 App, ErrorBoundary
+    ├── data/mockLogs.ts     demo data (used only when the backend is unreachable)
+    ├── features/
+    │   ├── approvals/       dual-custody Approvals panel
+    │   ├── attack/          attack cinematic and its state machine
+    │   ├── audit/           Audit trail panel
+    │   ├── auth/            Sign-in dialog
+    │   ├── hero/            landing section
+    │   ├── investigation/   AI investigation panel
+    │   ├── notifications/   push notifications and siren
+    │   ├── timeline/        counters, time axis, window grid and details
+    │   └── verification/    control bar, scan beam, event feed, threat detections
+    ├── services/
+    │   ├── apiClient.ts         typed fetch wrapper for docs/API.md
+    │   ├── apiLogRepository.ts  live repository (maps /api/status)
+    │   ├── mockLogRepository.ts demo repository
+    │   ├── logRepository.ts     the interface both implement
+    │   ├── session.ts           API key storage and roles
+    │   ├── preferences.ts       shortcut and sound settings
+    │   ├── firebase.ts, alarm.ts
+    ├── shared/              Dialog, focus trap, shortcut guard, UI atoms
+    ├── store/useVaultStore.ts   Zustand store
+    ├── test/                fake backend and store helpers for tests
+    └── types/log.ts
 ```
 
----
+## Stack
 
-## 🛠️ Technology Stack
-
-- **Framework**: [React 18](https://react.dev/) + [TypeScript 5](https://www.typescriptlang.org/)
-- **Bundler & Tooling**: [Vite 5](https://vitejs.dev/)
-- **Styling**: [Tailwind CSS 3](https://tailwindcss.com/) + Custom Keyframes & Glassmorphism
-- **Animations**: [Framer Motion 11](https://www.framer.com/motion/)
-- **State Management**: [Zustand 4](https://github.com/pmndrs/zustand)
-- **Icons**: [Lucide React](https://lucide.dev/)
-- **Testing**: [Vitest 2](https://vitest.dev/)
-
----
-
-## ⚡ Quick Start
-
-### 1. Install Dependencies
-```bash
-npm install
-```
-
-### 2. Start Development Server
-```bash
-npm run dev
-```
-Open `http://localhost:5173` in your browser.
-
-### 3. Run Test Suite
-```bash
-npm test
-```
-Executes all 72 unit and integration tests across 7 test suites.
-
-### 4. Build for Production
-```bash
-npm run build
-```
-Type checks via `tsc -b` and produces an optimized production bundle inside `dist/`.
-
-### 5. Lint & Typecheck
-```bash
-npm run lint
-```
+React 18, TypeScript 5, Vite 5, Tailwind CSS 3, Framer Motion 11, Zustand 4,
+Lucide icons, Firebase 13 (optional push), Vitest 2 + Testing Library + jsdom.
