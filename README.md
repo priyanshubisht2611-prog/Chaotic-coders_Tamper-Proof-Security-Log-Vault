@@ -164,7 +164,7 @@ AirPlay Receiver; turn it off or the API cannot start.
 | `backend/log_generator.py` | | `data/logs/log-generator.log` |
 | `backend/hash_windows.py` (seal + anchor every 30 s) | | `data/logs/hash-windows.log` |
 | `backend/dashboard_app.py` (demo mode) | http://127.0.0.1:5000 | `data/logs/api.log` |
-| Vite dev server (`/api` proxied to Flask), bound to 127.0.0.1 | http://127.0.0.1:3000 | `data/logs/frontend.log` |
+| Vite dev server (`/api` proxied to Flask), on 127.0.0.1 only | http://127.0.0.1:3000 | `data/logs/frontend.log` |
 
 `dev.sh` sets `SENTINEL_DEMO_MODE=1`, `SENTINEL_WINDOW_SECONDS=30` (unless you
 exported another value), keeps the vault in `data/dev/` and reads API keys from
@@ -182,13 +182,13 @@ python blockchain/deploy.py                            # once per new node
 python backend/log_generator.py                        # terminal 2
 SENTINEL_WINDOW_SECONDS=30 python backend/hash_windows.py
 SENTINEL_WINDOW_SECONDS=30 SENTINEL_DEMO_MODE=1 python backend/dashboard_app.py
-cd frontend && npm run dev -- --host 127.0.0.1          # http://127.0.0.1:3000
+cd frontend && npm run dev                             # http://127.0.0.1:3000
 ```
 
-Plain `npm run dev` listens on all network interfaces (`server.host: true` in
-`frontend/vite.config.ts`), and Vite proxies `/api` to Flask, so other machines on
-your network could then reach the dashboard and every `/api` route on port 3000.
-`dev.sh` and `dev.ps1` pass `--host 127.0.0.1`.
+Vite listens on 127.0.0.1 only (`server.host` in `frontend/vite.config.ts`),
+because it proxies `/api` to Flask. `npm run dev -- --host` opts in to listening
+on all network interfaces; other machines on your network can then reach the
+dashboard and every `/api` route on port 3000, so do that only deliberately.
 
 Without `dev.sh` the vault is in `data/`. `cd frontend && npm run build` makes
 `frontend/dist/`, which the Flask server also serves at http://127.0.0.1:5000/.
@@ -307,10 +307,10 @@ cd frontend && npm run build && npm run lint && npx vitest run
   key: anyone who can reach the API sees window statuses, hashes and reasons. The
   API listens on 127.0.0.1 with the Flask development server; it is not set up for
   production hosting. The Vite dev server proxies `/api` to Flask, so whoever can
-  reach port 3000 can reach the API too. `dev.sh`/`dev.ps1` bind Vite to
-  127.0.0.1, but a plain `npm run dev` listens on all interfaces
-  (`server.host: true` in `frontend/vite.config.ts`), which exposes the dashboard
-  and every `/api` route to your network. `backend/start_tunnel.py` can publish
+  reach port 3000 can reach the API too. Vite listens on 127.0.0.1 by default
+  (`frontend/vite.config.ts`, also under `dev.sh`/`dev.ps1`); `npm run dev -- --host`
+  opts in to all interfaces, which exposes the dashboard and every `/api` route to
+  your network. `backend/start_tunnel.py` can publish
   the API through a Cloudflare quick tunnel (refuses without API keys or with debug on, needs `--yes`).
 - **Resets and anchoring.** The contract's window sequence is append-only and
   contiguous, so a `reset_demo` does not restart it: new windows continue the

@@ -7,6 +7,9 @@ import { injectServiceWorkerConfig, FirebaseEnv } from './tooling/swConfig';
 
 const SW_FILE = 'firebase-messaging-sw.js';
 
+/** Interface the dev server listens on by default (see `server.host` below). */
+export const DEV_SERVER_HOST = '127.0.0.1';
+
 /** Version of the firebase package actually installed (see tooling/swConfig.ts for why). */
 function installedFirebaseVersion(): string {
   const pkg = JSON.parse(
@@ -50,7 +53,10 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 3000,
-      host: true,
+      // Loopback only: the dev server proxies every /api route to Flask, so listening
+      // on all interfaces would expose the dashboard and the API to the network.
+      // Opt in to LAN access deliberately with `npm run dev -- --host`.
+      host: DEV_SERVER_HOST,
       proxy: {
         // Flask backend (backend/dashboard_app.py) on port 5000
         '/api': {

@@ -9,8 +9,8 @@
 #   3. backend/log_generator.py   writes demo security events
 #   4. backend/hash_windows.py    seals a window every SENTINEL_WINDOW_SECONDS and anchors it
 #   5. backend/dashboard_app.py   the API on http://127.0.0.1:5000 (demo mode on)
-#   6. the Vite dev server        the dashboard on http://127.0.0.1:3000 (bound to 127.0.0.1 only;
-#                                 frontend/vite.config.ts alone would listen on all interfaces)
+#   6. the Vite dev server        the dashboard on http://127.0.0.1:3000 (loopback only, as set in
+#                                 frontend/vite.config.ts)
 # The output of each service goes to data/logs/<service>.log.
 #
 # Demo settings (export them before running to override):
@@ -184,9 +184,7 @@ wait_for "API" "$API_URL/api/health"
 # ---- 6. frontend -------------------------------------------------------------------------
 echo
 echo "[6/6] dashboard (Vite)"
-# --host 127.0.0.1 overrides `host: true` in vite.config.ts, so the dashboard and the
-# /api proxy are not reachable from other machines on the network.
-start_service frontend "$ROOT/frontend" npm run dev -- --host 127.0.0.1
+start_service frontend "$ROOT/frontend" npm run dev
 wait_for "Dashboard" "http://127.0.0.1:3000/"
 
 cat <<EOF

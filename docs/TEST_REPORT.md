@@ -78,6 +78,13 @@ request to the machine's LAN address on port 3000 got no connection, and windows
 every service and freed ports 8545, 5000 and 3000. `dev.ps1 -StopAfterSeconds 40`
 exited 0, with Vite on 127.0.0.1:3000, and left no process behind.
 
+Later on 2026-12-22 the default itself was changed: `frontend/vite.config.ts` now
+sets `server.host` to `127.0.0.1`, and `dev.sh`/`dev.ps1` run a plain `npm run dev`.
+A plain `npm run dev` then listened on `127.0.0.1:3000` only (netstat), answered
+200 there and refused a connection on the machine's LAN address; `npm run dev --
+--host` listened on `0.0.0.0:3000` and `[::]:3000`. `tooling/viteConfig.test.ts`
+checks the default.
+
 ## Issue found and fixed: anchoring after `reset_demo`
 
 After an approved `reset_demo` on the same contract, the next windows (ids 3 and

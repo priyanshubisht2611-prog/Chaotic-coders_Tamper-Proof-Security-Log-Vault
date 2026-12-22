@@ -105,13 +105,15 @@ and regenerate the lock file).
 ```bash
 cd frontend
 npm ci              # exact versions from package-lock.json
-npm run dev         # http://localhost:3000, /api/* is proxied to Flask on http://127.0.0.1:5000
+npm run dev         # http://127.0.0.1:3000, /api/* is proxied to Flask on http://127.0.0.1:5000
 ```
 
-`server.host: true` in `vite.config.ts` makes the dev server listen on all
-network interfaces, so other machines on your network can open the dashboard and,
-through the proxy, every `/api` route. Use `npm run dev -- --host 127.0.0.1` to
-keep it local (`scripts/dev.sh` does).
+The dev server listens on 127.0.0.1 only (`server.host` in `vite.config.ts`),
+because it proxies every `/api` route to Flask. To open the dashboard from another
+machine on purpose, run `npm run dev -- --host` (all interfaces) or
+`npm run dev -- --host <LAN address>`; anyone who can reach port 3000 can then
+reach the API through the proxy too, so only do this on a network you trust and
+with API keys configured.
 
 Start the backend in a second shell (see the root README) and reload the page
 for live mode. Without it the app runs on demo data.
@@ -120,7 +122,7 @@ for live mode. Without it the app runs on demo data.
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Vite dev server on port 3000 |
+| `npm run dev` | Vite dev server on http://127.0.0.1:3000 (`-- --host` to listen on the network) |
 | `npm run build` | type check (`tsc -b`) and production build into `dist/` (emptied first); Flask serves `dist/` |
 | `npm run lint` | ESLint, zero warnings allowed |
 | `npm test` | Vitest: 124 tests in 21 files (store, API client and repository with mocked `fetch`, components in jsdom) |
