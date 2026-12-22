@@ -117,9 +117,11 @@ public `/api/status` route.
   sealed but not yet anchored can still be rewritten locally.
 - `anchor_to_chain.py` refuses to anchor if the pending windows' logs no longer
   match their seals, or if the local chain conflicts with the anchors (rewritten
-  seal, gap, `previous_hash` not linking to the last anchored hash). A local
-  reset that restarts window ids at 0 therefore needs a fresh contract
-  (`deploy.py --force`).
+  seal, gap, `previous_hash` not linking to the last anchored hash). A reset
+  (`live_demo.archive_and_reset()`, the `reset_demo` action) keeps window ids
+  going, but the fresh vault's first window starts from the genesis hash, so
+  anchoring currently refuses it on the same contract (known issue, see the root
+  README). On a local node, restart the node and start a fresh vault instead.
 - The anchorer is trusted to send the correct hashes; access control limits who
   that is. The contract cannot check the SHA-256 window hashes themselves.
 - `verify_onchain.py` assumes windows are consecutive slices of `logs.txt`
