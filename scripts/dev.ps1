@@ -6,7 +6,7 @@
   PowerShell version of scripts/dev.sh (run scripts/setup.sh once first, from Git Bash).
   Starts a Hardhat node (reused if one already answers on port 8545), deploys LogVault
   if needed, then log_generator.py, hash_windows.py (seals and anchors), the API in demo
-  mode and the Vite dev server. Output goes to data\logs\<service>.log.
+  mode and the Vite dev server (bound to 127.0.0.1). Output goes to data\logs\<service>.log.
 
   Demo settings, unless already set in your session: SENTINEL_WINDOW_SECONDS=30,
   SENTINEL_DATA_DIR=<repo>\data\dev, SENTINEL_API_KEYS_FILE=<repo>\data\api_keys.json.
@@ -138,11 +138,12 @@ try {
     Wait-DevService 'API' "$ApiUrl/api/health" $api
 
     Write-Host "`n[6/6] dashboard (Vite)"
-    $web = Start-DevService 'frontend' (Join-Path $Root 'frontend') 'npm run dev'
+    # --host 127.0.0.1 overrides `host: true` in vite.config.ts (no access from the network).
+    $web = Start-DevService 'frontend' (Join-Path $Root 'frontend') 'npm run dev -- --host 127.0.0.1'
     Wait-DevService 'Dashboard' 'http://127.0.0.1:3000/' $web
 
     Write-Host "`nEverything is running. Press Ctrl+C to stop all services."
-    Write-Host "  Dashboard  http://localhost:3000"
+    Write-Host "  Dashboard  http://127.0.0.1:3000"
     Write-Host "  API        $ApiUrl/api/status"
     Write-Host "  Logs       data\logs\"
     Write-Host "The first window is sealed and anchored within $env:SENTINEL_WINDOW_SECONDS s; click 'Verify Logs' to refresh."

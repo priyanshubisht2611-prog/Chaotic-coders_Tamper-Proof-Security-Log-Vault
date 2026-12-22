@@ -163,7 +163,7 @@ AirPlay Receiver; turn it off or the API cannot start.
 | `backend/log_generator.py` | | `data/logs/log-generator.log` |
 | `backend/hash_windows.py` (seal + anchor every 30 s) | | `data/logs/hash-windows.log` |
 | `backend/dashboard_app.py` (demo mode) | http://127.0.0.1:5000 | `data/logs/api.log` |
-| Vite dev server (`/api` proxied to Flask) | http://localhost:3000 | `data/logs/frontend.log` |
+| Vite dev server (`/api` proxied to Flask), bound to 127.0.0.1 | http://127.0.0.1:3000 | `data/logs/frontend.log` |
 
 `dev.sh` sets `SENTINEL_DEMO_MODE=1`, `SENTINEL_WINDOW_SECONDS=30` (unless you
 exported another value), keeps the vault in `data/dev/` and reads API keys from
@@ -181,8 +181,13 @@ python blockchain/deploy.py                            # once per new node
 python backend/log_generator.py                        # terminal 2
 SENTINEL_WINDOW_SECONDS=30 python backend/hash_windows.py
 SENTINEL_WINDOW_SECONDS=30 SENTINEL_DEMO_MODE=1 python backend/dashboard_app.py
-cd frontend && npm run dev                             # http://localhost:3000
+cd frontend && npm run dev -- --host 127.0.0.1          # http://127.0.0.1:3000
 ```
+
+Plain `npm run dev` listens on all network interfaces (`server.host: true` in
+`frontend/vite.config.ts`), and Vite proxies `/api` to Flask, so other machines on
+your network could then reach the dashboard and every `/api` route on port 3000.
+`dev.sh` and `dev.ps1` pass `--host 127.0.0.1`.
 
 Without `dev.sh` the vault is in `data/`. `cd frontend && npm run build` makes
 `frontend/dist/`, which the Flask server also serves at http://127.0.0.1:5000/.
@@ -191,7 +196,7 @@ Without `dev.sh` the vault is in `data/`. `cd frontend && npm run build` makes
 
 With `bash scripts/dev.sh` running and the two admin keys created:
 
-1. Open http://localhost:3000 and click **Open Dashboard**. Within 30 s the first
+1. Open http://127.0.0.1:3000 and click **Open Dashboard**. Within 30 s the first
    window is sealed and anchored; click **Verify Logs** to re-read the status. The
    chips show **Live backend** and **Chain 31337**; windows turn `INTACT`.
 2. Click **Sign in** and paste alice's key. The bar shows `alice · admin`.
@@ -298,14 +303,20 @@ cd frontend && npm run build && npm run lint && npx vitest run
 - **Public status.** `/api/status`, `/api/health` and `/api/llm-status` need no
   key: anyone who can reach the API sees window statuses, hashes and reasons. The
   API listens on 127.0.0.1 with the Flask development server; it is not set up for
-  production hosting. `backend/start_tunnel.py` can publish it through a Cloudflare
-  quick tunnel (refuses without API keys or with debug on, needs `--yes`).
+  production hosting. The Vite dev server proxies `/api` to Flask, so whoever can
+  reach port 3000 can reach the API too. `dev.sh`/`dev.ps1` bind Vite to
+  127.0.0.1, but a plain `npm run dev` listens on all interfaces
+  (`server.host: true` in `frontend/vite.config.ts`), which exposes the dashboard
+  and every `/api` route to your network. `backend/start_tunnel.py` can publish
+  the API through a Cloudflare quick tunnel (refuses without API keys or with debug on, needs `--yes`).
 - **Known issue: anchoring after `reset_demo`.** After an approved reset on the
   same contract, new windows continue the old ids but start from the genesis
   hash, and `anchor_pending` refuses them ("does not link to the previous window
   hash"), so they stay `PENDING_ANCHOR`. Observed on 2026-12-22; it needs a code
-  fix in the backend. Workaround for demos: stop `dev.sh` and start it again (new
-  chain, fresh `data/dev`).
+  fix in the backend. Workaround for demos: stop `dev.sh`, also stop any Hardhat
+  node you started yourself on port 8545 (`dev.sh` reuses a running node and then
+  keeps `data/dev` and its deployment), and start `dev.sh` again: it then starts a
+  new chain and moves the old `data/dev` aside.
 - **Windows are defined by sealing time,** not by the timestamps inside the log
   lines.
 - **The JSON export is unsigned**; it is a snapshot of the dashboard, not proof.

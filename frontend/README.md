@@ -108,6 +108,11 @@ npm ci              # exact versions from package-lock.json
 npm run dev         # http://localhost:3000, /api/* is proxied to Flask on http://127.0.0.1:5000
 ```
 
+`server.host: true` in `vite.config.ts` makes the dev server listen on all
+network interfaces, so other machines on your network can open the dashboard and,
+through the proxy, every `/api` route. Use `npm run dev -- --host 127.0.0.1` to
+keep it local (`scripts/dev.sh` does).
+
 Start the backend in a second shell (see the root README) and reload the page
 for live mode. Without it the app runs on demo data.
 
