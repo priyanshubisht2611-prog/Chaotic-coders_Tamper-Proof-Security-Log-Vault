@@ -67,14 +67,26 @@ def _read_raw_lines():
         return [line for line in f.read().splitlines() if line.strip()]
 
 
-def _last_entry():
+def _chain_position():
+    """(seq, prev_hash) for the next entry.
+
+    seq is always "number of lines + 1", which is exactly what verify_audit()
+    expects, so seq numbers never repeat even if the file was damaged.
+    prev_hash is the last entry's entry_hash. If the last line is not a valid
+    entry (corrupt or hand-edited), we chain onto the sha256 of that raw line
+    instead of restarting at the genesis hash: the chain keeps going forward
+    and verify_audit() still reports the bad line."""
     lines = _read_raw_lines()
     if not lines:
-        return None
+        return 1, GENESIS_HASH
     try:
-        return json.loads(lines[-1])
+        last = json.loads(lines[-1])
     except json.JSONDecodeError:
-        return None
+        last = None
+    last_hash = last.get("entry_hash") if isinstance(last, dict) else None
+    if not isinstance(last_hash, str):
+        last_hash = hashlib.sha256(lines[-1].encode("utf-8")).hexdigest()
+    return len(lines) + 1, last_hash
 
 
 def log_action(actor, action, details=None, role=None, source_ip=None):
@@ -85,14 +97,7 @@ def log_action(actor, action, details=None, role=None, source_ip=None):
     path = config.AUDIT_FILE
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with state_io.locked(path):
-        last = _last_entry()
-        if last is None:
-            seq, prev_hash = 1, GENESIS_HASH
-        else:
-            # If the last line is corrupt we still chain onto what is there;
-            # verify_audit() will point at the corrupt entry.
-            seq = int(last.get("seq", 0)) + 1
-            prev_hash = last.get("entry_hash", GENESIS_HASH)
+        seq, prev_hash = _chain_position()
         entry = {
             "seq": seq,
             "timestamp": _now_iso(),

@@ -105,3 +105,28 @@ def test_api_audit_verify_reports_tampering(client, keys):
     _write_lines(lines)
     bad = client.get("/api/audit/verify", headers=auth(keys["viewer"])).get_json()
     assert bad["intact"] is False and bad["first_bad_seq"] == 1
+
+
+def test_append_after_a_corrupt_last_line_keeps_the_chain_going():
+    """A corrupt tail must not restart the chain at seq 1 / genesis (a fork)."""
+    for i in range(3):
+        audit_trail.log_action("alice", f"A{i}")
+    with open(config.AUDIT_FILE, "a", encoding="utf-8", newline="\n") as f:
+        f.write("{not json\n")
+    entry = audit_trail.log_action("alice", "AFTER")
+    assert entry["seq"] == 5
+    assert entry["prev_hash"] != audit_trail.GENESIS_HASH
+    import hashlib
+    assert entry["prev_hash"] == hashlib.sha256(b"{not json").hexdigest()
+    seqs = [json.loads(l)["seq"] for l in _lines() if l.startswith('{"')]
+    assert len(seqs) == len(set(seqs))              # no repeated seq numbers
+    assert audit_trail.verify_audit() == {"intact": False, "entries": 5, "first_bad_seq": 4}
+
+
+def test_append_after_an_edited_seq_uses_the_line_count():
+    audit_trail.log_action("alice", "ONE")
+    lines = _lines()
+    entry = json.loads(lines[0])
+    entry["seq"] = 99
+    _write_lines([json.dumps(entry)])
+    assert audit_trail.log_action("alice", "TWO")["seq"] == 2
