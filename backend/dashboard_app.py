@@ -152,8 +152,10 @@ def api_actions_pending():
     return ok(pending=dual_custody.list_pending())
 
 
-# At most this many windows per request are explained by the (slow) LLM;
-# the rest get the instant rule-based explanation.
+# At most this many LLM calls are ATTEMPTED per request (successful or not);
+# the remaining windows get the instant rule-based explanation. Together with
+# "stop after the first failure" this bounds one request to roughly
+# 1.5 s + 3 x 30 s even when Ollama is slow or broken.
 MAX_LLM_EXPLANATIONS = 3
 
 
@@ -178,14 +180,20 @@ def api_ai_investigate():
         result = ollama_explainer.explain_window(window, chain_connected)
         return ok(window_id=window_id, status=window.get("status"), **result)
 
+    to_explain = [w for w in windows if w.get("status") != "INTACT"]
+    # Probe Ollama once per request, and only if some window would use it.
+    llm_ok = (any(w.get("status") in ollama_explainer.LLM_STATUSES for w in to_explain)
+              and ollama_explainer.is_ollama_available())
+    attempts_left = MAX_LLM_EXPLANATIONS
     investigations = []
-    llm_budget = MAX_LLM_EXPLANATIONS
-    for window in windows:
-        if window.get("status") == "INTACT":
-            continue
-        result = ollama_explainer.explain_window(window, chain_connected, use_llm=llm_budget > 0)
-        if result["source"] == "ollama":
-            llm_budget -= 1
+    for window in to_explain:
+        try_llm = llm_ok and attempts_left > 0 and window.get("status") in ollama_explainer.LLM_STATUSES
+        if try_llm:
+            attempts_left -= 1               # counts failures too: each costs time
+        result = ollama_explainer.explain_window(window, chain_connected,
+                                                 use_llm=try_llm, check_available=False)
+        if try_llm and result["source"] != "ollama":
+            llm_ok = False                   # Ollama failed once: do not wait on it again
         investigations.append({"window_id": window.get("window_id"),
                                "status": window.get("status"), **result})
     return ok(investigations=investigations)

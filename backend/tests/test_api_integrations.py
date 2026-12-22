@@ -239,6 +239,48 @@ def test_ai_investigate_uses_ollama_when_available(client, keys, report, monkeyp
     assert body["source"] == "ollama" and body["model"] == "test-model"
 
 
+def _count_ollama(monkeypatch, answer):
+    calls = {"available": 0, "generate": 0}
+
+    def available():
+        calls["available"] += 1
+        return True
+
+    def generate(prompt):
+        calls["generate"] += 1
+        return answer
+    monkeypatch.setattr(ollama_explainer, "is_ollama_available", available)
+    monkeypatch.setattr(ollama_explainer, "ask_ollama", generate)
+    return calls
+
+
+def test_failing_ollama_is_tried_once_per_request(client, keys, report, monkeypatch):
+    """Review finding: failures did not use up the LLM budget, so 20 tampered
+    windows meant 20 x (1.5 s probe + 30 s timeout) in one request."""
+    report["windows"] = [fake_window(i, "TAMPERED") for i in range(20)]
+    calls = _count_ollama(monkeypatch, None)
+    body = client.get("/api/ai-investigate", headers=auth(keys["viewer"])).get_json()
+    assert len(body["investigations"]) == 20
+    assert {i["source"] for i in body["investigations"]} == {"rule_based"}
+    assert calls == {"available": 1, "generate": 1}
+
+
+def test_working_ollama_is_capped_per_request(client, keys, report, monkeypatch, app_module):
+    report["windows"] = [fake_window(i, "TAMPERED") for i in range(20)]
+    calls = _count_ollama(monkeypatch, "LLM text")
+    body = client.get("/api/ai-investigate", headers=auth(keys["viewer"])).get_json()
+    sources = [i["source"] for i in body["investigations"]]
+    assert sources.count("ollama") == app_module.MAX_LLM_EXPLANATIONS
+    assert calls == {"available": 1, "generate": app_module.MAX_LLM_EXPLANATIONS}
+
+
+def test_no_ollama_probe_when_nothing_needs_it(client, keys, report, monkeypatch):
+    report["windows"] = [fake_window(0), fake_window(1, "PENDING_ANCHOR", anchored=False)]
+    calls = _count_ollama(monkeypatch, "LLM text")
+    client.get("/api/ai-investigate", headers=auth(keys["viewer"]))
+    assert calls == {"available": 0, "generate": 0}
+
+
 def test_ollama_failure_falls_back_to_rules(monkeypatch):
     monkeypatch.setattr(ollama_explainer, "is_ollama_available", lambda: True)
     monkeypatch.setattr(ollama_explainer, "ask_ollama", lambda prompt: None)

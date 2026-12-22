@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 
 AVAILABILITY_TIMEOUT_SECONDS = 1.5
 REQUEST_TIMEOUT_SECONDS = 30
+# Only real problems are worth a (slow) LLM explanation.
+LLM_STATUSES = ("TAMPERED", "MISSING")
 
 
 def is_ollama_available():
@@ -98,10 +100,12 @@ def ask_ollama(prompt):
     return text or None
 
 
-def explain_window(window, chain_connected=True, use_llm=True):
+def explain_window(window, chain_connected=True, use_llm=True, check_available=True):
     """Explain one window of the /api/status report.
+    check_available=False skips the availability probe (the caller already did it).
     Returns {"explanation", "source": "ollama" | "rule_based", "model": str | None}."""
-    if use_llm and window.get("status") in ("TAMPERED", "MISSING") and is_ollama_available():
+    if (use_llm and window.get("status") in LLM_STATUSES
+            and (not check_available or is_ollama_available())):
         text = ask_ollama(_prompt(window, chain_connected))
         if text:
             return {"explanation": text, "source": "ollama", "model": config.OLLAMA_MODEL}
