@@ -48,8 +48,11 @@ def _utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _read_log_lines(path=None):
-    """All lines currently in logs.txt ([] if the file does not exist)."""
+def read_log_lines(path=None):
+    """All lines of logs.txt, or of the log file at `path` (e.g. in an archive
+    folder); [] if the file does not exist. Read as bytes and split on "\n"
+    only, exactly like the sealer, so every verifier (and the blockchain
+    scripts) hashes the same lines."""
     try:
         with open(path or LOG_FILE, "rb") as f:
             return vault_hash.split_log_lines(f.read())
@@ -103,10 +106,18 @@ class LocalWindow:
         self.error = None
 
 
-def _recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENESIS_HASH):
+def recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENESIS_HASH):
     """Recompute every record of `chain` from `all_lines` (windows occupy
     consecutive lines, in chain order). Never raises: a malformed record is
     reported on that record only, so one bad entry cannot hide the others.
+    Returns [LocalWindow]. Used by get_report() and by blockchain/anchor_to_chain.py.
+
+    Windows are taken at their fixed positions; there is deliberately no search
+    for a shifted window. A deleted or inserted line therefore also marks the
+    windows after it TAMPERED (their lines moved); the first TAMPERED window is
+    where the change happened. Searching for the seal at another offset would
+    name only that window, but would also accept a forged line inserted
+    BETWEEN two windows, because every window still matches somewhere.
 
     first_id: the id the first window must have (0, or the id after the last
     archived run). first_previous: the previous_hash the first window must have
@@ -266,13 +277,13 @@ def _archived_rows(runs, archived_ids, checks):
             chain = state_io.read_json(os.path.join(folder, "hash_chain.json"), default=[])
             if not isinstance(chain, list):
                 raise ValueError("hash_chain.json is not a list")
-            lines = _read_log_lines(os.path.join(folder, "logs.txt"))
+            lines = read_log_lines(os.path.join(folder, "logs.txt"))
         except (OSError, ValueError) as e:
             chain, lines = [], []
             unreadable = str(e)
         else:
             unreadable = None
-        by_id = {w.window_id: w for w in _recompute_local(
+        by_id = {w.window_id: w for w in recompute_local(
             chain, lines, int(run["first_window_id"]), hash_windows.start_hash_of_run(runs, index))}
         label = f"Archived in {run['archived_to']}"
         for wid in ids:
@@ -311,7 +322,7 @@ def get_report():
                 chain = []
                 problems.append(f"{LOCAL_VAULT_ERROR} hash_chain.json is unreadable: {e}")
             try:
-                all_lines = _read_log_lines()
+                all_lines = read_log_lines()
             except OSError as e:
                 problems.append(f"{LOCAL_VAULT_ERROR} logs.txt is unreadable: {e}")
             try:
@@ -325,7 +336,7 @@ def get_report():
         first_id, first_previous = 0, vault_hash.GENESIS_HASH
         problems.append(f"{LOCAL_VAULT_ERROR} the vault is locked by another process: {e}")
 
-    local = _recompute_local(chain, all_lines, first_id, first_previous)
+    local = recompute_local(chain, all_lines, first_id, first_previous)
 
     try:
         client, reason = chain_client.get_client()

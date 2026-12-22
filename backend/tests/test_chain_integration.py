@@ -236,7 +236,7 @@ def test_scripts_work_from_any_directory(data_dir, tmp_path_factory):
 
     verified = run_script("verify_onchain.py", BLOCKCHAIN_DIR, data_dir)
     assert verified.returncode == 0, verified.stdout + verified.stderr
-    assert "5 MATCH" in verified.stdout
+    assert "Total 5: 5 intact" in verified.stdout
 
     # Edit one log line of window 2 -> exactly that window is reported.
     logs = (data_dir / "logs.txt").read_text(encoding="utf-8").splitlines()
@@ -245,8 +245,8 @@ def test_scripts_work_from_any_directory(data_dir, tmp_path_factory):
     (data_dir / "logs.txt").write_text("\n".join(logs) + "\n", encoding="utf-8")
     verified = run_script("verify_onchain.py", elsewhere, data_dir)
     assert verified.returncode == 1
-    assert "4 MATCH, 1 MISMATCH" in verified.stdout
-    assert "Window    2: MISMATCH" in verified.stdout
+    assert "4 intact, 0 pending anchor, 1 tampered" in verified.stdout
+    assert "     2  TAMPERED" in verified.stdout
 
     # Anchoring refuses while a pending window's logs do not match its seal.
     more, more_lines = make_chain(1, start=5, prev=entries[-1]["window_hash"])
@@ -279,7 +279,10 @@ def test_deploy_with_anchorer_saves_the_deployment_and_allows_it(data_dir):
     assert c.contract.functions.isAnchorer(extra).call() is True
 
 
-def test_verify_script_flags_only_the_window_with_a_deleted_or_inserted_line(data_dir):
+def test_verify_script_flags_a_deleted_or_inserted_line_from_its_window_on(data_dir):
+    """Windows sit at fixed positions: the window with the deleted or inserted
+    line and every window after it (their lines moved) are TAMPERED; the windows
+    before it stay INTACT. Same result as /api/status and backend/verify.py."""
     entries, lines = make_chain(6)
     state_io.write_json(str(data_dir / "hash_chain.json"), entries)
     (data_dir / "logs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -296,5 +299,5 @@ def test_verify_script_flags_only_the_window_with_a_deleted_or_inserted_line(dat
         (data_dir / "logs.txt").write_text("\n".join(changed) + "\n", encoding="utf-8")
         verified = run_script("verify_onchain.py", REPO_ROOT, data_dir)
         assert verified.returncode == 1, verified.stdout + verified.stderr
-        assert "Summary: 5 MATCH, 1 MISMATCH" in verified.stdout, verified.stdout
-        assert "Window    1: MISMATCH" in verified.stdout
+        assert "Total 6: 1 intact, 0 pending anchor, 5 tampered" in verified.stdout, verified.stdout
+        assert "     0  INTACT" in verified.stdout and "     1  TAMPERED" in verified.stdout

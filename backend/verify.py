@@ -48,12 +48,17 @@ def format_report(report):
     return out
 
 
-def main():
-    report = verification_core.get_report()
-    print("\n".join(format_report(report)))
+def exit_code(report):
+    """1 if a window is TAMPERED or MISSING or a state file is unreadable, else 0."""
     bad = [w for w in report["windows"] if w["status"] in BAD_STATUSES]
     unreadable = verification_core.LOCAL_VAULT_ERROR in (report["chain"]["reason"] or "")
     return 1 if bad or unreadable else 0
+
+
+def main():
+    report = verification_core.get_report()
+    print("\n".join(format_report(report)))
+    return exit_code(report)
 
 
 if __name__ == "__main__":

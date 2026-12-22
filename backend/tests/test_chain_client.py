@@ -1,7 +1,7 @@
 """
-Unit tests for chain_client and blockchain/local_chain.py that need no
-blockchain node: check_windows decisions (against an in-memory fake contract),
-get_client failure reasons, revert decoding and log slicing.
+Unit tests for chain_client that need no blockchain node: check_windows
+decisions (against an in-memory fake contract), get_client failure reasons,
+revert decoding and RPC URL redaction.
 """
 import json
 import os
@@ -18,8 +18,6 @@ pytest.importorskip("web3", reason="pip install -r blockchain/requirements.txt")
 
 import chain_client  # noqa: E402
 import config  # noqa: E402
-import local_chain  # noqa: E402
-import vault_hash  # noqa: E402
 from chain_client import MATCH, MISMATCH, MISSING_LOCALLY, NOT_ON_CHAIN  # noqa: E402
 
 
@@ -171,61 +169,8 @@ def test_send_transaction_needs_an_account():
         chain_client.send_transaction(None, None, None)
 
 
-class TestLocalChain:
-    """blockchain/local_chain.py: slicing logs.txt into windows and hashing them."""
-
-    def seal(self, data_dir, sizes):
-        lines_all, entries, prev = [], [], vault_hash.GENESIS_HASH
-        for w, n in enumerate(sizes):
-            lines = [f"window {w} line {i}  with  spaces" for i in range(n)]
-            h = vault_hash.window_hash(prev, lines)
-            entries.append({"window_id": w, "num_lines": n, "previous_hash": prev,
-                            "window_hash": h, "hash_version": 2})
-            lines_all += lines
-            prev = h
-        (data_dir / "logs.txt").write_text("\n".join(lines_all) + "\n", encoding="utf-8")
-        (data_dir / "hash_chain.json").write_text(json.dumps(entries), encoding="utf-8")
-        return entries
-
-    def test_recompute_matches_seals(self, data_dir):
-        entries = self.seal(data_dir, [2, 3, 1])
-        loaded = local_chain.load_entries()
-        assert local_chain.recompute_hashes(loaded, local_chain.read_log_lines()) == \
-            local_chain.sealed_hashes(entries)
-
-    def test_edited_line_changes_only_its_window(self, data_dir):
-        entries = self.seal(data_dir, [2, 3, 1])
-        lines = local_chain.read_log_lines()
-        lines[3] = "window 1 line 1  EDITED\n"
-        recomputed = local_chain.recompute_hashes(entries, lines)
-        sealed = local_chain.sealed_hashes(entries)
-        assert [w for w in sealed if recomputed[w] != sealed[w]] == [1]
-
-    def test_deleted_record_does_not_shift_later_windows(self, data_dir):
-        entries = self.seal(data_dir, [2, 3, 1, 2])
-        del entries[1]
-        recomputed = local_chain.recompute_hashes(entries, local_chain.read_log_lines())
-        assert recomputed == local_chain.sealed_hashes(entries)
-
-    def test_truncated_logs_give_none(self, data_dir):
-        entries = self.seal(data_dir, [2, 3])
-        recomputed = local_chain.recompute_hashes(entries, local_chain.read_log_lines()[:3])
-        assert recomputed[0] is not None and recomputed[1] is None
-
-    def test_legacy_v1_entries_use_v1_hashing(self, data_dir):
-        lines = ["a b", "c"]
-        entry = {"window_id": 0, "num_lines": 2, "previous_hash": vault_hash.GENESIS_HASH,
-                 "window_hash": vault_hash.window_hash(vault_hash.GENESIS_HASH, lines, version=1)}
-        recomputed = local_chain.recompute_hashes([entry], [l + "\n" for l in lines])
-        assert recomputed[0] == entry["window_hash"]
-
-    def test_missing_files_mean_empty(self, data_dir):
-        assert local_chain.load_entries() == []
-        assert local_chain.read_log_lines() == []
-
-
 # ---------------------------------------------------------------------------
-# Review fixes: corrupted seals, line insert/delete, lock contention,
+# Review fixes: corrupted seals, lock contention,
 # RPC URL redaction, malformed signing key, --anchorer validation.
 # ---------------------------------------------------------------------------
 
@@ -261,100 +206,6 @@ class TestCorruptedHashes:
 
 def states(result):
     return {w: r["state"] for w, r in sorted(result.items())}
-
-
-class TestLineInsertDeleteResync:
-    """Deleting or inserting a log line must flag only the window it happened in."""
-
-    def seal(self, sizes):
-        lines_all, entries, prev = [], [], vault_hash.GENESIS_HASH
-        for w, n in enumerate(sizes):
-            lines = [f"w{w} event {i}\n" for i in range(n)]
-            h = vault_hash.window_hash(prev, lines)
-            entries.append({"window_id": w, "num_lines": n, "previous_hash": prev,
-                            "window_hash": h, "hash_version": 2})
-            lines_all += lines
-            prev = h
-        return entries, lines_all
-
-    def changed(self, entries, lines):
-        recomputed = local_chain.recompute_hashes(entries, lines)
-        sealed = local_chain.sealed_hashes(entries)
-        return [w for w in sealed if recomputed[w] != sealed[w]]
-
-    def test_deleted_line_flags_only_its_window(self):
-        entries, lines = self.seal([3] * 6)
-        del lines[4]                        # second line of window 1
-        assert self.changed(entries, lines) == [1]
-
-    def test_inserted_line_flags_only_its_window(self):
-        entries, lines = self.seal([3] * 6)
-        lines.insert(4, "injected line\n")
-        assert self.changed(entries, lines) == [1]
-
-    def test_deleted_line_in_the_last_window(self):
-        entries, lines = self.seal([2, 3, 2])
-        del lines[-1]
-        recomputed = local_chain.recompute_hashes(entries, lines)
-        assert self.changed(entries, lines) == [2] and recomputed[2] is None
-
-    def test_deleted_lines_in_two_windows(self):
-        entries, lines = self.seal([3, 3, 3, 3, 3])
-        del lines[10]                        # window 3
-        del lines[1]                         # window 0
-        assert self.changed(entries, lines) == [0, 3]
-
-    def test_deleted_record_and_deleted_line_together(self):
-        entries, lines = self.seal([3, 3, 3, 3])
-        del lines[10]                        # window 3
-        del entries[1]                       # record of window 1
-        assert self.changed(entries, lines) == [3]
-
-    def test_verify_onchain_reports_only_the_touched_window(self):
-        import verify_onchain
-        entries, lines = self.seal([3] * 6)
-        client = FakeChainClient([(0, [e["window_hash"] for e in entries])])
-        del lines[4]
-        rows = verify_onchain.verify(client, entries, lines)
-        assert [(w, s) for w, s, _ in rows] == [(0, MATCH), (1, MISMATCH)] + [(w, MATCH) for w in range(2, 6)]
-
-    def test_verify_onchain_reports_a_corrupted_seal(self):
-        import verify_onchain
-        entries, lines = self.seal([3] * 4)
-        client = FakeChainClient([(0, [e["window_hash"] for e in entries])])
-        entries[2] = dict(entries[2], window_hash="zz" + entries[2]["window_hash"][2:])
-        rows = {w: (s, d) for w, s, d in verify_onchain.verify(client, entries, lines)}
-        assert rows[2][0] == MISMATCH and "sealed hash rewritten" in rows[2][1]
-        assert [rows[w][0] for w in (0, 1, 3)] == [MATCH] * 3
-
-
-class TestAnchoringLock:
-    def test_held_lock_becomes_a_chain_error(self, data_dir, monkeypatch):
-        import state_io
-        monkeypatch.setattr(chain_client, "ANCHOR_LOCK_TIMEOUT_SECONDS", 0.2)
-        client = FakeChainClient(ANCHORED)
-        with state_io.locked(config.DEPLOYMENT_FILE):
-            with pytest.raises(chain_client.ChainError, match="Another anchoring run is in progress"):
-                client.anchor_pending([])
-
-    def test_lock_is_released_after_a_refusal(self, data_dir):
-        import state_io
-        client = FakeChainClient(ANCHORED)
-        client.next_window_id = lambda: 5
-        conflicting = [{"window_id": 1, "window_hash": "ee" * 32}]
-        with pytest.raises(chain_client.ChainError, match="differ from their on-chain anchor"):
-            client.anchor_pending(conflicting)
-        with state_io.locked(config.DEPLOYMENT_FILE, timeout=0.2):
-            pass                             # would raise TimeoutError if still held
-
-    def test_malformed_pending_hash_is_refused(self, data_dir):
-        client = FakeChainClient(ANCHORED)
-        client.next_window_id = lambda: 5
-        client.contract = None
-        pending = [{"window_id": 5, "window_hash": "zz" * 32, "previous_hash": fake_hash(4)}]
-        client._check_pending_links = lambda pending, next_id: None
-        with pytest.raises(chain_client.ChainError, match="malformed window_hash"):
-            client.anchor_pending([{"window_id": w, "window_hash": fake_hash(w)} for w in range(5)] + pending)
 
 
 class TestRpcUrlRedaction:

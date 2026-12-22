@@ -67,7 +67,9 @@ and a match is reported as `PENDING_ANCHOR`, never `INTACT`.
   allow-list, two-step ownership transfer, per-window Merkle proofs, an event that
   carries every window hash so a verifier can name the changed window.
 - One verifier for the API, the dashboard and the CLIs (`backend/verify.py`,
-  `blockchain/verify_onchain.py`, exit code 1 when something is wrong).
+  `blockchain/verify_onchain.py`, which also needs the chain; exit code 1 when
+  something is wrong). Windows are read at fixed positions in `logs.txt`, so a
+  deleted or inserted line marks its window and every later one `TAMPERED`.
 - Flask API ([docs/API.md](docs/API.md)) with API keys stored as SHA-256 hashes,
   sent only in the `X-API-Key` header, and three roles (`viewer < operator < admin`).
 - Dual custody: `reset_demo`, `purge_archive` and `rotate_keys` run only after a

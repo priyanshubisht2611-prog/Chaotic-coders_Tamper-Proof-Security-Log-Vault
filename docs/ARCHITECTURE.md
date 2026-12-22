@@ -16,7 +16,7 @@ hash_windows.py (every SENTINEL_WINDOW_SECONDS, on wall-clock boundaries)
 verification_core.get_report()  ◀── logs.txt + hash_chain.json + LogVault (roots, events)
   │            │                 │
   ▼            ▼                 ▼
-/api/status   backend/verify.py  (blockchain/verify_onchain.py uses the same chain_client checks)
+/api/status   backend/verify.py  blockchain/verify_onchain.py (same report; needs the chain)
   │
 React dashboard (Vite dev server :3000 proxies /api to Flask :5000)
 ```
@@ -85,16 +85,22 @@ known-answer Merkle vectors shared with the Python tests.
   windows do not start at `nextWindowId`, are not contiguous, or do not link to the
   last anchored hash. RPC URLs in messages are reduced to `scheme://host[:port]`.
 - `blockchain/deploy.py`, `anchor_to_chain.py`, `verify_onchain.py` are CLIs over
-  this client. Exit codes: `deploy.py` 0 ok, 1 any error (an unreachable node
+  this client. `anchor_to_chain.py` checks pending windows with the verifier's own
+  `verification_core.recompute_local`, and `verify_onchain.py` prints
+  `verification_core.get_report()`, so there is one recomputation for every
+  path. Exit codes: `deploy.py` 0 ok, 1 any error (an unreachable node
   included); `anchor_to_chain.py` 0 ok or nothing to anchor, 1 refused or unreadable local
-  chain, 2 chain or contract unreachable; `verify_onchain.py` 0 all match, 1 tampering, 2 chain
-  unavailable.
+  chain, 2 chain or contract unreachable; `verify_onchain.py` 0 nothing TAMPERED or
+  MISSING, 1 tampering or unreadable state, 2 chain unavailable.
 
 ### Verifier: `backend/verification_core.py`
 
 `get_report()` returns the `/api/status` body. Under the chain lock it reads the
 chain, the logs and `archived_runs.json`, recomputes every window from the
-current lines (windows are consecutive slices of `logs.txt`), checks the chain
+current lines (windows are consecutive slices of `logs.txt`, read at fixed
+positions: a deleted or inserted line also marks every later window TAMPERED,
+because a search for shifted windows would accept a line forged between two
+windows), checks the chain
 structure (the first window at the expected id, linked to the genesis hash or,
 after a reset, to the archived run's last window hash; consecutive ids;
 `previous_hash` links) and,

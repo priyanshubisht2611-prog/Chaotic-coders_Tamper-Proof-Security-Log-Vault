@@ -51,14 +51,22 @@ hashPair(a, b) = keccak256(min(a,b) ++ max(a,b))      (sorted pair, as OpenZeppe
 
 ### What verification reports
 
-`blockchain/verify_onchain.py` and `chain_client.check_windows()` use these states:
+`blockchain/verify_onchain.py` prints the same report as `backend/verify.py` and
+`/api/status` (it calls `verification_core.get_report()`), with the window
+statuses `INTACT`, `TAMPERED`, `MISSING` and `PENDING_ANCHOR` described in
+[docs/API.md](../docs/API.md). The only difference: it needs the chain and
+exits with `2` when it cannot reach it, where `verify.py` falls back to the
+local seals.
+
+Underneath, `chain_client.check_windows()` compares hashes with the anchors and
+returns these states per window:
 
 | state | meaning |
 |---|---|
-| `MATCH` | the window's logs and its sealed hash both equal the anchored hash |
-| `MISMATCH` | log lines were changed, or the sealed hash in `hash_chain.json` was rewritten (the output says which) |
-| `MISSING_LOCALLY` | the window is anchored but its record (or its log lines) is gone locally |
-| `NOT_ON_CHAIN` | sealed locally, not anchored yet |
+| `MATCH` | the given hash equals the anchored hash |
+| `MISMATCH` | the window is anchored, but the given hash differs from the anchor |
+| `MISSING_LOCALLY` | the window is anchored but no hash was given for it (its record or log lines are gone) |
+| `NOT_ON_CHAIN` | not anchored yet |
 
 For each batch the root of the local hashes is compared first; only when it
 differs are the per-window hashes from the event used (after checking that they
@@ -81,7 +89,7 @@ npx hardhat node             # http://127.0.0.1:8545, chain id 31337
 # terminal B: these work from ANY directory
 python blockchain/deploy.py          # writes data/deployment.json
 python blockchain/anchor_to_chain.py # anchors all pending windows as one batch
-python blockchain/verify_onchain.py  # exit 0 = all anchored windows match
+python blockchain/verify_onchain.py  # exit 0 = nothing TAMPERED or MISSING
 ```
 
 `deploy.py` compiles the contract itself if the artifact is missing and
@@ -129,12 +137,15 @@ public `/api/status` route.
   gone, anchoring stops at the gap instead of skipping it.
 - The anchorer is trusted to send the correct hashes; access control limits who
   that is. The contract cannot check the SHA-256 window hashes themselves.
-- `verify_onchain.py` assumes windows are consecutive slices of `logs.txt`
-  (`num_lines` each). Whenever a window's lines do not reproduce its seal at the
-  expected position (a line was inserted or deleted, or a record was removed),
-  it searches for the offset that does, starting after the last window that
-  matched. So only the window that was really touched is reported. A seal that
-  is not valid hex is reported as MISMATCH, not a crash.
+- Windows are consecutive slices of `logs.txt` (`num_lines` each), and every
+  verifier, `anchor_to_chain.py` and `verify_onchain.py` included, reads them at
+  those fixed positions (`verification_core.recompute_local`, bytes split on
+  `\n` only, like the sealer). A deleted or inserted line therefore marks its
+  window and every later window TAMPERED, because their lines moved; the first
+  TAMPERED window is where the change happened. (An earlier version searched for
+  each window's seal at a shifted offset to name only one window, but that also
+  accepted a forged line inserted *between* two windows.) A seal that is not
+  valid hex is reported as TAMPERED, not a crash.
 - Neither `num_lines` nor `previous_hash` is part of the Merkle leaf (leaf =
   window id + window hash). The window hash itself commits to `previous_hash`,
   and `anchor_pending` refuses pending windows that do not link to the last
