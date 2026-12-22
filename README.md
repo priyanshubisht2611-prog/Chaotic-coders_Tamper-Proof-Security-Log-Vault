@@ -297,6 +297,20 @@ cd frontend && npm run build && npm run lint && npx vitest run
 
 ## Security model and known limitations
 
+- **The data folder is a trust boundary.** Everything in `data/` (or
+  `SENTINEL_DATA_DIR`) can be changed by whoever can write that folder, and
+  only the on-chain anchors protect against them. So:
+  `deployment.json` can be deleted or repointed: pin the contract with
+  `SENTINEL_CONTRACT_ADDRESS` outside the folder (then `verify.py` exits 2 if
+  the pinned contract cannot be checked). `archived_runs.json` cannot hide
+  anything: an archived window is left out only while its archived evidence
+  still matches its anchor. `api_keys.json` is there **by default**
+  (`SENTINEL_API_KEYS_FILE`): someone who can write it can add two admin keys
+  and approve any dual-custody action (`reset_demo`, `purge_archive`,
+  `rotate_keys`), so roles and dual custody do not protect against them. Keep
+  the key file outside the data folder, readable only by the service account,
+  for anything beyond a demo. The audit trail is in the folder too (next item).
+
 - **Trust in the anchorer key.** The contract cannot check SHA-256 window hashes;
   it stores whatever an allow-listed anchorer sends. Whoever holds that key can
   anchor a wrong or unlinked sequence. A window is protected only after it is
@@ -307,10 +321,14 @@ cd frontend && npm run build && npm run lint && npx vitest run
   keeps its chain in memory: stopping it loses every anchor. Using a public
   network (RPC URL, chain id, funded anchorer key) is supported by the
   configuration but was not exercised in today's runs.
-- **Audit trail head is not anchored.** Editing, inserting or deleting an entry in
-  the middle of `audit_log.jsonl` is detected, but truncating the end of the file
-  or rewriting the whole file is not, because the latest `entry_hash` is not
-  stored anywhere else.
+- **The audit trail is not tamper-proof.** Its hash chain uses plain SHA-256
+  without a secret key, and its latest `entry_hash` is not stored anywhere else.
+  It detects accidental or careless edits (a changed, inserted or deleted entry
+  whose hashes were not recomputed), but anyone who can write `audit_log.jsonl`
+  can change an entry (for example who approved a dual-custody action) and
+  recompute every later hash, or truncate or rewrite the file, and
+  `/api/audit/verify` still reports it intact. Making it tamper-evident would
+  need an HMAC key kept outside the data folder or anchoring its latest hash.
 - **Demo-mode endpoints.** `SENTINEL_DEMO_MODE=1` lets any operator change log
   lines through `/api/simulate-attack`. Keep it off outside demos (default off;
   the route then answers 404).

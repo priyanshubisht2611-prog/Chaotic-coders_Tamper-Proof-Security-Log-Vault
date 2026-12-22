@@ -10,8 +10,8 @@ This dashboard shows what the backend reports for every window (see
 
 | Status | Meaning |
 |---|---|
-| `INTACT` | recomputed hash equals the reference (the on-chain anchor if anchored, else the local seal) |
-| `TAMPERED` | recomputed hash differs from the reference, or the seal differs from the anchor |
+| `INTACT` | recomputed hash equals the on-chain anchor (never without an anchor) |
+| `TAMPERED` | recomputed hash differs from the anchor (or, not anchored yet, from the local seal), or the seal differs from the anchor |
 | `MISSING` | anchored on-chain, but the local record or its log lines are gone |
 | `PENDING_ANCHOR` | matches its local seal, not anchored on-chain yet (or the chain is offline) |
 

@@ -6,7 +6,8 @@ modules. Change it only together with every side that depends on it.
 ## Authentication and roles
 
 - Send the key in the `X-API-Key` header. Keys in the query string are rejected.
-- Keys live in `SENTINEL_API_KEYS_FILE` (default `data/api_keys.json`), stored as
+- Keys live in `SENTINEL_API_KEYS_FILE` (default `data/api_keys.json`; whoever can
+  write the data folder can then add keys, so keep it elsewhere outside demos), stored as
   SHA-256 hashes, never in source code or in the frontend bundle:
 
   ```json
@@ -91,8 +92,8 @@ Window `status` values:
 
 | status | meaning |
 |---|---|
-| `INTACT` | recomputed hash equals the reference: the on-chain anchor if anchored, else the local seal |
-| `TAMPERED` | recomputed hash differs from the reference, or the local seal differs from the on-chain anchor (`reason` says which) |
+| `INTACT` | recomputed hash equals the on-chain anchor (never reported for a window that is not anchored) |
+| `TAMPERED` | recomputed hash differs from the on-chain anchor, or (not anchored) from the local seal, or the local seal differs from the anchor, or the record does not fit the chain (`reason` says which) |
 | `MISSING` | anchored on-chain, but its local record or log lines are gone |
 | `PENDING_ANCHOR` | matches its local seal, but is not anchored on-chain yet (or the chain is offline) |
 
@@ -105,9 +106,11 @@ seen). If a contract is configured (`SENTINEL_CONTRACT_ADDRESS` or
 not a normal local-only vault. The response is still 200.
 
 ### POST /api/simulate-attack  (demo mode only)
-Body `{"window_id": 3}` (optional; default: the newest INTACT window).
+Body `{"window_id": 3}` (optional; default: the newest `INTACT` window, else the newest
+`PENDING_ANCHOR` one, e.g. while the chain is offline).
 Changes one log line inside that window. It never deletes files.
-`{"success": true, "window_id": 3, "line_index": 2}`. `409` if no window can be tampered.
+`{"success": true, "window_id": 3, "line_index": 2}`. `409` if no window can be tampered
+(none is `INTACT` or `PENDING_ANCHOR`, or the chosen window has no record or lines left).
 
 ### Dual custody: /api/actions/*
 - `POST /api/actions/request` body `{"action": "reset_demo" | "purge_archive" | "rotate_keys", "details": {...}}`.
@@ -128,8 +131,10 @@ folders older than N days. Result: `{"purged": [folder, ...], "kept_unanchored":
 "older_than_days": N}`; a folder whose windows are not all anchored yet is kept. Anchored
 windows of a purged folder are reported `MISSING` from then on; that is deliberate.
 
-`reset_demo` archives the whole data folder to `data/archive/<timestamp>/` and starts fresh.
-Evidence is never deleted. Window ids and the hash chain continue across the reset (the
+`reset_demo` moves the vault files (logs, chain, state and any other runtime file) into
+`data/archive/<timestamp>/` and starts fresh; the API keys, audit trail, approvals, push
+tokens, `deployment.json`, `archived_runs.json` and `archive/` itself stay. It is refused
+(the result has an `error`) while a configured chain is unreachable. Evidence is never deleted. Window ids and the hash chain continue across the reset (the
 first new window links to the archived run's last window hash), so new windows are
 anchored as the next batch on the same contract. Anchored windows of the archived run
 are still verified from the archive folder: `INTACT` ones leave `/api/status`, any other
@@ -141,7 +146,8 @@ are still verified from the archive folder: `INTACT` ones leave `/api/status`, a
 `{"success": true, "entries": [{"seq", "timestamp", "actor", "role", "action",
 "details", "source_ip", "prev_hash", "entry_hash"}]}`.
 Each entry's `entry_hash` = sha256 of its canonical JSON (without `entry_hash`)
-including `prev_hash`, so the trail is hash-chained.
+including `prev_hash`, so the trail is hash-chained. The hash has no secret key: an edit
+whose later hashes were recomputed is not detected (see the README's security model).
 
 ### GET /api/audit/verify
 `{"success": true, "intact": true, "entries": 42, "first_bad_seq": null}`
@@ -165,8 +171,10 @@ Works with or without the chain.
 Without `window_id`: one explanation per non-INTACT window under `"investigations": [...]`.
 
 ### POST /api/cloud-sync
-`{"success": true, "configured": true, "synced": 3, "skipped": 5, "failed": 0, "message": "..."}`.
-When S3 is not configured: `{"success": false, "configured": false, "error": "Cloud sync is not configured (set SENTINEL_S3_BUCKET)"}`.
+`{"success": true, "configured": true, "synced": 3, "skipped": 5, "failed": 0,
+"hash_changed": [2], "errors": ["..."], "message": "..."}`. `hash_changed` lists windows
+whose hash differs from their last backup (investigate them).
+When S3 is not configured: HTTP `503` with `{"success": false, "configured": false, "error": "Cloud sync is not configured (set SENTINEL_S3_BUCKET)"}`.
 Only windows that actually uploaded are marked as synced.
 
 ## Python module interfaces (backend)
@@ -179,6 +187,6 @@ Only windows that actually uploaded are marked as synced.
   (without `success`). `dashboard_app` returns it as-is.
 - `live_demo.tamper_window(window_id=None) -> {"window_id", "line_index"}` — raises
   `ValueError` if nothing can be tampered.
-- `live_demo.archive_and_reset() -> {"archived_to": path}` — moves the data folder
-  contents into `config.ARCHIVE_DIR/<timestamp>/`, resets `hash_state.json` and
+- `live_demo.archive_and_reset() -> {"archived_to": path}` — moves the vault files
+  (everything except `live_demo.KEEP_ON_RESET`) into `config.ARCHIVE_DIR/<timestamp>/`, resets `hash_state.json` and
   appends the run (id range, archive folder, `last_window_hash`) to `archived_runs.json`.

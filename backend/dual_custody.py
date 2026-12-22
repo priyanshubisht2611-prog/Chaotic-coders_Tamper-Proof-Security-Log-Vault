@@ -41,7 +41,9 @@ class CustodyError(Exception):
 # ---- action handlers --------------------------------------------------------------
 
 def _reset_demo(details):
-    """Archive the whole data folder and start fresh. Evidence is moved, never deleted."""
+    """Move the vault files (logs, chain, state) into data/archive/<timestamp>/ and
+    start fresh. Keys, audit trail, approvals, push tokens, deployment and
+    archived_runs.json stay (live_demo.KEEP_ON_RESET). Evidence is moved, never deleted."""
     import live_demo   # imported here: live_demo is only needed when this runs
     return live_demo.archive_and_reset()
 

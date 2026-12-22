@@ -161,8 +161,10 @@ makes a new key with `manage_keys.py rotate`. Every decision is audited.
 `audit_log.jsonl`, one entry per API action:
 `{seq, timestamp, actor, role, action, details, source_ip, prev_hash, entry_hash}`,
 `entry_hash = sha256(canonical JSON without entry_hash)`. `verify_audit()`
-reports the first broken entry. Truncating the end of the file or rewriting it
-completely is not detectable, because the latest `entry_hash` is not anchored.
+reports the first broken entry. The hash has no secret key and the latest
+`entry_hash` is not anchored, so this only catches careless edits: whoever can
+write the file can change an entry and recompute the later hashes, or truncate
+or rewrite the file, without `verify_audit()` noticing.
 
 ### Scoring: `behavior_scoring.py`
 
@@ -201,6 +203,13 @@ detections, dual-custody approvals, audit trail, push alerts. Details in
 [../frontend/README.md](../frontend/README.md).
 
 ## Trust boundaries
+
+- Whoever can write the data folder can change every file in it. Only the
+  on-chain anchors are out of their reach, so the verifier never lets a local
+  file excuse an anchored window, and the contract can be pinned outside the
+  folder (`SENTINEL_CONTRACT_ADDRESS`). `api_keys.json` (by default) and
+  `audit_log.jsonl` are in the folder and are NOT protected against this
+  writer: they could add admin keys or rewrite the audit trail.
 
 - The on-chain anchor is the reference; the local seal alone is not trusted once a
   window is anchored.
