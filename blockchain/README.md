@@ -103,7 +103,12 @@ tampering found, `2` chain or contract not reachable.
 
 Without `SENTINEL_ANCHOR_PRIVATE_KEY` the first unlocked account of the node is
 used, **only** on local dev chains (31337 / 1337). Never commit a real key; put
-it in your shell environment or a git-ignored `.env`.
+it in your shell environment or a git-ignored `.env` (see `.env.example`).
+A malformed key does not switch verification off: the client stays read-only
+and anchoring fails with a clear message (the key itself is never printed).
+Error messages show the RPC URL only as `scheme://host[:port]`, because hosted
+RPC URLs often carry an API key in the path and these messages reach the
+public `/api/status` route.
 
 ### Trust model and limits
 
@@ -118,8 +123,18 @@ it in your shell environment or a git-ignored `.env`.
 - The anchorer is trusted to send the correct hashes; access control limits who
   that is. The contract cannot check the SHA-256 window hashes themselves.
 - `verify_onchain.py` assumes windows are consecutive slices of `logs.txt`
-  (`num_lines` each). If a record was deleted, it re-finds where the next
-  window's lines start by searching for the offset that reproduces its seal.
+  (`num_lines` each). Whenever a window's lines do not reproduce its seal at the
+  expected position (a line was inserted or deleted, or a record was removed),
+  it searches for the offset that does, starting after the last window that
+  matched. So only the window that was really touched is reported. A seal that
+  is not valid hex is reported as MISMATCH, not a crash.
+- Neither `num_lines` nor `previous_hash` is part of the Merkle leaf (leaf =
+  window id + window hash). The window hash itself commits to `previous_hash`,
+  and `anchor_pending` refuses pending windows that do not link to the last
+  anchored hash, but the contract cannot check that link: an anchorer key that
+  is compromised could anchor an unlinked sequence.
+- Only one anchoring run at a time: a second run (API + CLI) waits up to 10 s
+  for the lock and then fails with "Another anchoring run is in progress".
 
 ## Tests
 
