@@ -373,12 +373,19 @@ def dispatch_push(tokens, title, body, data, tag="sentinel-alert"):
     return {"sent": sent, "errors": errors, "pruned": len(stale)}
 
 
+DUPLICATE = "duplicate"
+RATE_LIMITED = "rate_limited"
+
+
 class AlertGate:
-    """Deduplicates alerts by a server-side key and caps the total alert rate.
+    """Deduplicates alerts by a server-side key and caps how often one kind of
+    alert can be pushed.
 
     - the same key is let through at most once per `cooldown` seconds,
-    - at most `max_per_minute` alerts pass in any 60 seconds,
-    - old keys are pruned, so the memory used stays bounded."""
+    - at most `max_per_minute` notifications pass in any 60 seconds,
+    - old keys are pruned, so the memory used stays bounded.
+    Each kind of alert has its own gate (see Alerts), so a flood of one kind
+    can never silence another."""
 
     def __init__(self, cooldown=60, max_per_minute=10, clock=time.monotonic):
         self.cooldown = cooldown
@@ -388,19 +395,28 @@ class AlertGate:
         self._recent = []
         self._lock = threading.Lock()
 
-    def allow(self, key):
-        """Returns (allowed, reason)."""
+    def admit(self, keys):
+        """Ask to send ONE notification covering `keys` (a list of strings).
+
+        Returns (fresh, reason):
+        - fresh  = the keys not already sent within the cooldown,
+        - reason = None          -> send it; the fresh keys are now marked as sent,
+                   DUPLICATE     -> every key was sent recently (fresh is empty),
+                   RATE_LIMITED  -> too many notifications this minute; the fresh
+                                    keys are NOT marked, so a later call can send them."""
         with self._lock:
             now = self.clock()
             self._last_sent = {k: t for k, t in self._last_sent.items() if now - t < self.cooldown}
             self._recent = [t for t in self._recent if now - t < 60]
-            if key in self._last_sent:
-                return False, "duplicate (cooldown active)"
+            fresh = [k for k in dict.fromkeys(keys) if k not in self._last_sent]
+            if not fresh:
+                return [], DUPLICATE
             if len(self._recent) >= self.max_per_minute:
-                return False, "rate limit reached"
-            self._last_sent[key] = now
+                return fresh, RATE_LIMITED
+            for k in fresh:
+                self._last_sent[k] = now
             self._recent.append(now)
-            return True, None
+            return fresh, None
 
     def reset(self):
         with self._lock:
@@ -409,15 +425,28 @@ class AlertGate:
 
 
 class Alerts:
-    """Server-side alert sending shared by several routes."""
+    """Server-side alert sending shared by several routes.
+
+    Breach, risk and manual alerts have separate gates: before, they shared one
+    budget, so a burst of risk alerts (or an operator sending manual alerts)
+    could suppress a real breach alert in the same minute."""
 
     def __init__(self):
-        self.gate = AlertGate()
+        # Breach keys are per window and status, so they are naturally rare;
+        # the higher cap only stops a pathological flood.
+        self.breach_gate = AlertGate(cooldown=60, max_per_minute=30)
+        self.risk_gate = AlertGate(cooldown=60, max_per_minute=10)
+        self.manual_gate = AlertGate(cooldown=60, max_per_minute=10)
+
+    def reset(self):
+        for gate in (self.breach_gate, self.risk_gate, self.manual_gate):
+            gate.reset()
 
     def notify_breach(self, window_id, status, background=False):
-        allowed, reason = self.gate.allow(f"breach:{status}:{window_id}")
-        if not allowed:
-            return {"sent": 0, "suppressed": reason}
+        """Returns {"sent", "pruned", "suppressed": None | DUPLICATE | RATE_LIMITED}."""
+        _fresh, reason = self.breach_gate.admit([f"breach:{status}:{window_id}"])
+        if reason:
+            return {"sent": 0, "pruned": 0, "suppressed": reason}
         what = "deleted" if status == "MISSING" else "tampered with"
         kwargs = dict(tokens=load_tokens(), title="VAULT BREACH DETECTED",
                       body=f"Window {window_id} has been {what}. Immediate investigation required.",
@@ -425,7 +454,7 @@ class Alerts:
                       tag="sentinel-breach")
         if background:
             threading.Thread(target=dispatch_push, kwargs=kwargs, daemon=True).start()
-            return {"sent": None, "suppressed": None}
+            return {"sent": None, "pruned": None, "suppressed": None}
         return {**dispatch_push(**kwargs), "suppressed": None}
 
 
@@ -470,9 +499,10 @@ def api_send_alert():
     tokens = [target] if target is not None else stored
     if not tokens:
         return fail(409, "No registered devices to notify")
-    allowed, reason = alerts.gate.allow(f"manual:{g.principal['name']}:{title}:{target}")
-    if not allowed:
-        return fail(429, f"Alert suppressed: {reason}")
+    _fresh, reason = alerts.manual_gate.admit([f"manual:{g.principal['name']}:{title}:{target}"])
+    if reason:
+        return fail(429, f"Alert suppressed: {reason.replace('_', ' ')}",
+                    deduped=reason == DUPLICATE, rate_limited=reason == RATE_LIMITED)
 
     result = dispatch_push(tokens, title, text, {"severity": severity, "source": "sentinel-vault"},
                            tag="sentinel-vault-alert")
@@ -497,11 +527,15 @@ def api_breach_alert():
     if window.get("status") not in ("TAMPERED", "MISSING"):
         return fail(409, f"Window {window_id} is {window.get('status')}; no breach to report")
     result = alerts.notify_breach(window_id, window["status"])
-    if result["suppressed"]:
-        return ok(sent=0, deduped=True, message=f"Alert suppressed: {result['suppressed']}")
+    reason = result["suppressed"]
+    if reason:
+        message = ("Alert already sent for this window in the last minute" if reason == DUPLICATE
+                   else "Alert suppressed: breach alert rate limit reached, try again in a minute")
+        return ok(sent=0, deduped=reason == DUPLICATE, rate_limited=reason == RATE_LIMITED,
+                  message=message)
     audit("BREACH_ALERT_SENT", {"window_id": window_id, "status": window["status"],
                                 "sent": result["sent"]})
-    return ok(sent=result["sent"], pruned=result["pruned"], deduped=False,
+    return ok(sent=result["sent"], pruned=result["pruned"], deduped=False, rate_limited=False,
               fcm_available=get_messaging() is not None,
               message=f"Breach alert sent to {result['sent']} device(s).")
 
@@ -509,26 +543,31 @@ def api_breach_alert():
 @app.route("/api/risk-alerts", methods=["POST"])
 @require_role("operator")
 def api_risk_alerts():
-    """Push alerts for HIGH-risk users and detected attacks (server-computed)."""
+    """Push ONE notification summarising the HIGH-risk users and detected
+    attacks (server-computed) that were not already alerted in the last minute.
+    Batching means a long list of risky users costs one push, never a flood."""
     analysis = behavior_scoring.calculate_all_scores()
-    candidates = [(f"risk:{s['user']}", f"High-risk user: {s['user']}",
-                   f"Risk score {s['score']} ({', '.join(s['reasons'][:3])})")
-                  for s in analysis["scores"] if s["level"] == "HIGH"]
-    candidates += [(f"attack:{a['type']}:{a['source_ip']}:{a['user']}:{a['window_start']}",
-                    a["type"].replace("_", " ").title() + " detected", a["detail"])
-                   for a in analysis["alerts"]]
+    high = [s for s in analysis["scores"] if s["level"] == "HIGH"]
+    candidates = {f"risk:{s['user']}": f"High-risk user {s['user']} (score {s['score']})"
+                  for s in high}
+    for a in analysis["alerts"]:
+        key = f"attack:{a['type']}:{a['source_ip']}:{a['user']}:{a['window_start']}"
+        candidates[key] = f"{a['type'].replace('_', ' ').title()}: {a['detail']}"
 
-    tokens = load_tokens()
-    alerted = []
-    for key, title, text in candidates:
-        if not alerts.gate.allow(key)[0]:
-            continue
-        result = dispatch_push(tokens, title, text, {"severity": "high-risk"}, tag="sentinel-risk")
-        alerted.append({"key": key, "title": title, "sent": result["sent"]})
-    if alerted:
-        audit("RISK_ALERTS_SENT", {"alerted": alerted})
-    return ok(high_risk_users=sum(1 for s in analysis["scores"] if s["level"] == "HIGH"),
-              detections=len(analysis["alerts"]), alerted=alerted,
+    fresh, reason = alerts.risk_gate.admit(list(candidates)) if candidates else ([], None)
+    sent = 0
+    if fresh and reason is None:
+        lines = [candidates[k] for k in fresh]
+        title = f"{len(lines)} security risk{'s' if len(lines) > 1 else ''} detected"
+        text = "; ".join(lines[:3]) + (f" (+{len(lines) - 3} more)" if len(lines) > 3 else "")
+        sent = dispatch_push(load_tokens(), title, text, {"severity": "high-risk"},
+                             tag="sentinel-risk")["sent"]
+        audit("RISK_ALERTS_SENT", {"keys": fresh, "sent": sent})
+    alerted = fresh if reason is None else []
+    return ok(high_risk_users=len(high), detections=len(analysis["alerts"]),
+              alerted=[{"key": k, "summary": candidates[k]} for k in alerted], sent=sent,
+              duplicates=len(candidates) - len(fresh),
+              rate_limited=len(fresh) if reason == RATE_LIMITED else 0,
               fcm_available=get_messaging() is not None)
 
 

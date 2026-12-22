@@ -94,7 +94,7 @@ def report(monkeypatch):
 def app_module():
     """dashboard_app with a fresh alert rate limiter and no Ollama/Firebase."""
     import dashboard_app
-    dashboard_app.alerts.gate.reset()
+    dashboard_app.alerts.reset()
     return dashboard_app
 
 

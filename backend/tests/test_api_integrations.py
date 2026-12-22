@@ -190,23 +190,82 @@ def test_breach_alert_only_for_server_confirmed_breaches(client, keys, report, m
 def test_alert_gate_dedups_rate_limits_and_prunes(app_module):
     now = [0.0]
     gate = app_module.AlertGate(cooldown=60, max_per_minute=3, clock=lambda: now[0])
-    assert gate.allow("a")[0] and not gate.allow("a")[0]
-    assert gate.allow("b")[0] and gate.allow("c")[0]
-    assert gate.allow("d") == (False, "rate limit reached")
+    assert gate.admit(["a"]) == (["a"], None)
+    assert gate.admit(["a"]) == ([], app_module.DUPLICATE)
+    assert gate.admit(["b"])[1] is None and gate.admit(["c", "a"]) == (["c"], None)
+    # rate limited: the key is reported as fresh but NOT marked as sent
+    assert gate.admit(["d"]) == (["d"], app_module.RATE_LIMITED)
     now[0] = 61.0
-    assert gate.allow("a")[0]
-    assert len(gate._last_sent) == 1      # expired keys were pruned
+    assert gate.admit(["a", "d"]) == (["a", "d"], None)
+    assert set(gate._last_sent) == {"a", "d"}      # expired keys were pruned
+
+
+def _write_log(lines):
+    with open(config.LOG_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _many_high_risk_users(n):
+    """n users, each with a brute-force burst (=> HIGH score and one detection)."""
+    return [f"[2026-12-22 10:00:0{i}] AUTH_FAILURE user=u{u} ip=198.51.100.{u}"
+            for u in range(n) for i in range(6)]
 
 
 def test_risk_alerts_use_server_scores(client, keys, messaging):
     _register(client, keys["operator"], FAKE_TOKEN_A)
-    lines = [f"[2026-12-22 10:00:0{i}] AUTH_FAILURE user=admin ip=203.0.113.7" for i in range(6)]
-    with open(config.LOG_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    _write_log([f"[2026-12-22 10:00:0{i}] AUTH_FAILURE user=admin ip=203.0.113.7" for i in range(6)])
     body = client.post("/api/risk-alerts", headers=auth(keys["operator"])).get_json()
-    assert body["detections"] == 1 and len(body["alerted"]) >= 1
+    assert body["detections"] == 1 and len(body["alerted"]) == 2    # the user + the attack
+    assert body["sent"] == 1 and messaging.sent == [FAKE_TOKEN_A]   # ONE batched push
     repeat = client.post("/api/risk-alerts", headers=auth(keys["operator"])).get_json()
-    assert repeat["alerted"] == []      # deduplicated
+    assert repeat["alerted"] == [] and repeat["duplicates"] == 2 and repeat["sent"] == 0
+
+
+def test_many_risks_are_one_push_and_nothing_is_silently_dropped(client, keys, messaging):
+    _register(client, keys["operator"], FAKE_TOKEN_A)
+    _write_log(_many_high_risk_users(12))
+    body = client.post("/api/risk-alerts", headers=auth(keys["operator"])).get_json()
+    assert body["high_risk_users"] == 12 and body["detections"] == 12
+    assert len(body["alerted"]) == 24 and body["rate_limited"] == 0
+    assert messaging.sent == [FAKE_TOKEN_A]
+
+
+def test_risk_alert_flood_cannot_suppress_a_breach_alert(client, keys, report, messaging, app_module):
+    """Review finding: risk and breach alerts shared one budget, so >10 risk
+    alerts silenced a real TAMPERED alert and reported it as 'deduped'."""
+    _register(client, keys["operator"], FAKE_TOKEN_A)
+    op = auth(keys["operator"])
+    for n in range(app_module.alerts.risk_gate.max_per_minute + 2):
+        _write_log(_many_high_risk_users(n + 1))           # a new user each time => fresh keys
+        client.post("/api/risk-alerts", headers=op)
+    last = client.post("/api/risk-alerts", headers=op).get_json()
+    assert last["rate_limited"] > 0 and last["alerted"] == []
+    for _ in range(app_module.alerts.manual_gate.max_per_minute + 1):   # and a manual flood
+        client.post("/api/send-alert", headers=op, json={"title": f"t{_}"})
+    body = client.post("/api/breach-alert", headers=op, json={"window_id": 1}).get_json()
+    assert body["sent"] == 1 and body["deduped"] is False and body["rate_limited"] is False
+
+
+def test_breach_rate_limit_is_reported_as_rate_limited_not_deduped(client, keys, report, messaging,
+                                                                    app_module, monkeypatch):
+    _register(client, keys["operator"], FAKE_TOKEN_A)
+    monkeypatch.setattr(app_module.alerts.breach_gate, "max_per_minute", 1)
+    report["windows"] = [fake_window(1, "TAMPERED"), fake_window(2, "TAMPERED")]
+    op = auth(keys["operator"])
+    assert client.post("/api/breach-alert", headers=op, json={"window_id": 1}).get_json()["sent"] == 1
+    body = client.post("/api/breach-alert", headers=op, json={"window_id": 2}).get_json()
+    assert body["rate_limited"] is True and body["deduped"] is False and body["sent"] == 0
+
+
+def test_manual_alert_rate_limit_is_429(client, keys, messaging, app_module, monkeypatch):
+    _register(client, keys["operator"], FAKE_TOKEN_A)
+    monkeypatch.setattr(app_module.alerts.manual_gate, "max_per_minute", 1)
+    op = auth(keys["operator"])
+    assert client.post("/api/send-alert", headers=op, json={"title": "a"}).status_code == 200
+    again = client.post("/api/send-alert", headers=op, json={"title": "a"})
+    assert again.status_code == 429 and again.get_json()["deduped"] is True
+    other = client.post("/api/send-alert", headers=op, json={"title": "b"})
+    assert other.status_code == 429 and other.get_json()["rate_limited"] is True
 
 
 # ---- AI investigation ------------------------------------------------------------------------------
