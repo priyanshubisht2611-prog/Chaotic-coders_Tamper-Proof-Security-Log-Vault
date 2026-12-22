@@ -1,42 +1,60 @@
-import hashlib
-import json
+"""
+Command-line tamper check.
 
-CHAIN_FILE = "hash_chain.json"
-LOG_FILE = "logs.txt"
+A thin wrapper around verification_core.get_report(), so the CLI, the API and
+the dashboard can never disagree (the old copy of the hash code here reported
+TAMPERED for untouched logs).
 
-def load_chain():
-    with open(CHAIN_FILE, "r") as f:
-        return json.load(f)
+Run:  python backend/verify.py
+Exit code: 0 if nothing is TAMPERED or MISSING, 1 otherwise (also 1 when a state
+file is unreadable). Usable in scripts and CI.
+"""
+import sys
 
-def recompute_hash(lines, previous_hash):
-    combined = previous_hash + "".join(lines)
-    return hashlib.sha256(combined.encode()).hexdigest()
+import verification_core
+
+BAD_STATUSES = (verification_core.TAMPERED, verification_core.MISSING)
+
+
+def _short(h):
+    return (h[:16] + "...") if h else "-"
+
+
+def format_report(report):
+    """The report as a printable table (list of lines)."""
+    chain = report["chain"]
+    out = []
+    if chain["connected"]:
+        out.append(f"Blockchain: connected (chain id {chain['chain_id']}, contract {chain['address']})")
+    else:
+        out.append("Blockchain: NOT connected - windows checked against local seals only")
+    if chain["reason"]:
+        out.append(f"Note: {chain['reason']}")
+
+    windows = report["windows"]
+    if not windows:
+        out.append("No windows have been sealed yet. Run hash_windows.py first.")
+        return out
+
+    out.append("")
+    out.append(f"{'Window':>6}  {'Status':<15} {'Sealed':<19} {'Recomputed':<19} Reason")
+    for w in windows:
+        out.append(f"{w['window_id']:>6}  {w['status']:<15} {_short(w['sealed_hash']):<19} "
+                   f"{_short(w['recomputed_hash']):<19} {w['reason']}")
+    s = report["summary"]
+    out.append("")
+    out.append(f"Total {s['total']}: {s['intact']} intact, {s['pending_anchor']} pending anchor, "
+               f"{s['tampered']} tampered, {s['missing']} missing")
+    return out
+
 
 def main():
-    chain = load_chain()
+    report = verification_core.get_report()
+    print("\n".join(format_report(report)))
+    bad = [w for w in report["windows"] if w["status"] in BAD_STATUSES]
+    unreadable = verification_core.LOCAL_VAULT_ERROR in (report["chain"]["reason"] or "")
+    return 1 if bad or unreadable else 0
 
-    with open(LOG_FILE, "r") as f:
-        all_lines = f.readlines()
-
-    print(f"Total windows on record: {len(chain)}")
-    print("Verifying each window...\n")
-
-    position = 0
-    for entry in chain:
-        window_id = entry["window_id"]
-        num_lines = entry["num_lines"]
-        stored_hash = entry["window_hash"]
-        previous_hash = entry["previous_hash"]
-
-        window_lines = all_lines[position : position + num_lines]
-        position += num_lines
-
-        recomputed = recompute_hash(window_lines, previous_hash)
-
-        if recomputed == stored_hash:
-            print(f"Window {window_id}: INTACT")
-        else:
-            print(f"Window {window_id}: TAMPERED  (expected {stored_hash[:16]}..., got {recomputed[:16]}...)")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

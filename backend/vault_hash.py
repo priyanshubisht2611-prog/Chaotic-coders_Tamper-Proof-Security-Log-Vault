@@ -7,10 +7,16 @@ so the sealer and the verifiers can never disagree again.
 
 Version 2 (current)
     sha256( canonical JSON of {"v": 2, "prev": <previous hash hex>, "lines": [<line>, ...]} )
-    - each line is the raw log line with only its trailing "\\r\\n" removed
-      (inner and leading whitespace is evidence and is kept),
+    - each line is the raw log line with only its line ending removed: exactly
+      one "\\n" and at most one "\\r" before it (so CRLF and LF files hash the
+      same, but any other whitespace, including extra "\\r", is evidence),
     - JSON encoding makes the line boundaries unambiguous, so moving text
-      between two lines changes the hash (v1 did not: "ab"+"c" == "a"+"bc").
+      between two lines changes the hash (v1 did not: "ab"+"c" == "a"+"bc"),
+    - the payload is hashed as the ORIGINAL bytes of each line: logs.txt is
+      decoded with "surrogateescape", which keeps an invalid UTF-8 byte as a
+      placeholder that turns back into the same byte when the payload is
+      encoded. A lossy decode (errors="replace") would hash a broken byte and a
+      real U+FFFD character the same, so swapping one for the other went unseen.
 
 Version 1 (legacy, verification only)
     sha256( prev + "".join(line.strip() for line in lines) )
@@ -24,9 +30,53 @@ HASH_VERSION = 2
 GENESIS_HASH = "0" * 64
 
 
+# Codec error handler that round-trips every byte of logs.txt (see above).
+BYTE_SAFE = "surrogateescape"
+
+
 def canonical_line(line):
-    """A log line as it is hashed: trailing CR/LF removed, everything else kept."""
-    return line.rstrip("\r\n")
+    """A log line as it is hashed: its line ending removed, everything else kept.
+
+    Only ONE "\\n" and at most ONE "\\r" before it are removed. rstrip("\\r\\n")
+    removed any number of them, so appending "\\r\\r\\r" to a sealed line went
+    unnoticed."""
+    if line.endswith("\n"):
+        line = line[:-1]
+    if line.endswith("\r"):
+        line = line[:-1]
+    return line
+
+
+def decode_log_bytes(data):
+    """logs.txt bytes -> str without losing any byte (invalid UTF-8 bytes become
+    placeholder characters that encode_log_text() turns back into the same bytes)."""
+    return data.decode("utf-8", errors=BYTE_SAFE)
+
+
+def encode_log_text(text):
+    """Inverse of decode_log_bytes(): the exact original bytes."""
+    return text.encode("utf-8", errors=BYTE_SAFE)
+
+
+def display_line(line):
+    """A line made safe for JSON files and screens: an invalid byte shows as U+FFFD.
+    For display only, never for hashing."""
+    return encode_log_text(line).decode("utf-8", errors="replace")
+
+
+def split_log_lines(data):
+    """Split raw logs.txt bytes into lines, keeping each trailing "\n".
+
+    Only "\n" ends a line. (str.splitlines() would also split on characters
+    such as U+2028 inside a line, so the sealer and the verifier could count
+    lines differently.) A last piece without "\n" is returned as-is: it is a
+    line still being written."""
+    text = decode_log_bytes(bytes(data)) if isinstance(data, (bytes, bytearray)) else data
+    lines = text.split("\n")
+    result = [l + "\n" for l in lines[:-1]]
+    if lines[-1]:
+        result.append(lines[-1])
+    return result
 
 
 def window_hash(previous_hash, lines, version=HASH_VERSION):
@@ -39,14 +89,14 @@ def window_hash(previous_hash, lines, version=HASH_VERSION):
     prev = previous_hash or ""
     if version == 1:
         combined = prev + "".join(l.strip() for l in lines)
-        return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+        return hashlib.sha256(encode_log_text(combined)).hexdigest()
     if version != 2:
         raise ValueError(f"Unknown window hash version: {version}")
     payload = json.dumps(
         {"v": 2, "prev": prev, "lines": [canonical_line(l) for l in lines]},
         ensure_ascii=False, separators=(",", ":"), sort_keys=True,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(encode_log_text(payload)).hexdigest()
 
 
 def entry_version(entry):

@@ -1,11 +1,26 @@
+"""
+Generates realistic-looking security events into logs.txt for demos.
+
+Each line is appended in one locked write (state_io.append_line), so the
+sealer (hash_windows.py) and the verifier never see half a line and two
+writers can never interleave inside a line.
+
+Run:  python backend/log_generator.py             (forever, 1-3 s apart)
+      python backend/log_generator.py --count 20  (20 lines, then exit)
+"""
+import argparse
 import random
 import time
 from datetime import datetime
+
 from faker import Faker
+
+import config
+import state_io
 
 fake = Faker()
 
-LOG_FILE = "logs.txt"
+LOG_FILE = config.LOG_FILE
 
 EVENT_TYPES = [
     "AUTH_SUCCESS",
@@ -57,6 +72,7 @@ SEVERITY = {
     "INTRUSION_ATTEMPT": "CRITICAL",
 }
 
+
 def generate_log_line():
     event = random.choice(EVENT_TYPES)
     ip = fake.ipv4()
@@ -66,15 +82,33 @@ def generate_log_line():
     line = f"[{timestamp}] [{severity}] {event} user={user} ip={ip}"
     return line
 
-def main():
-    print("Log generator started (22 event types). Press Ctrl+C to stop.")
-    with open(LOG_FILE, "a") as f:
-        while True:
-            line = generate_log_line()
-            print(line)
-            f.write(line + "\n")
-            f.flush()
-            time.sleep(random.uniform(1, 3))
+
+def write_lines(count, min_delay=1.0, max_delay=3.0):
+    """Append `count` log lines (None = forever), pausing between them."""
+    written = 0
+    while count is None or written < count:
+        line = generate_log_line()
+        state_io.append_line(LOG_FILE, line)
+        print(line)
+        written += 1
+        if count is None or written < count:
+            time.sleep(random.uniform(min_delay, max_delay))
+    return written
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Write demo security events to logs.txt.")
+    parser.add_argument("--count", type=int, default=None, help="number of lines (default: forever)")
+    parser.add_argument("--delay", type=float, nargs=2, default=(1.0, 3.0), metavar=("MIN", "MAX"),
+                        help="seconds between lines (default: 1 3)")
+    args = parser.parse_args(argv)
+    config.ensure_data_dir()
+    print(f"Log generator started (22 event types), writing to {LOG_FILE}. Press Ctrl+C to stop.")
+    try:
+        write_lines(args.count, *args.delay)
+    except KeyboardInterrupt:
+        print("Stopped.")
+
 
 if __name__ == "__main__":
     main()

@@ -79,12 +79,18 @@ def write_json(path, data, indent=2):
 
 def write_text(path, text):
     """Atomically replace `path` with `text` (UTF-8)."""
+    write_bytes(path, text.encode("utf-8"))
+
+
+def write_bytes(path, data):
+    """Atomically replace `path` with the raw bytes `data`.
+    Used for logs.txt, whose bytes are evidence and must be kept exactly."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         for attempt in range(50):           # Windows: a reader may briefly hold the file open
