@@ -76,7 +76,8 @@ known-answer Merkle vectors shared with the Python tests.
 ### Chain client: `backend/chain_client.py`
 
 - `get_client()` returns `(client, None)` or `(None, reason)` and never raises. It
-  reads `deployment.json`, checks the node's chain id (and `SENTINEL_CHAIN_ID`),
+  uses `SENTINEL_CONTRACT_ADDRESS` when set (and refuses a `deployment.json` that
+  names another address), else `deployment.json`; it checks the node's chain id (and `SENTINEL_CHAIN_ID`),
   that code exists at the address and that it is a v2 contract. It signs with
   `SENTINEL_ANCHOR_PRIVATE_KEY`, or on a local dev chain (31337/1337) with the
   node's first unlocked account. A malformed key gives a read-only client.
@@ -119,7 +120,9 @@ re-checked against their archive folder and left out only while they are
 `INTACT` there; tampered or missing archived windows are always reported
 (`archived_runs.json` is in the data folder, so it cannot be allowed to excuse
 anything). `backend/verify.py` prints the same report and exits 1 on `TAMPERED`,
-`MISSING` or unreadable state.
+`MISSING` or unreadable state, and 2 when a contract is configured but the
+chain cannot be checked (then `chain.reason` starts with "Contract configured
+but unavailable, anchors NOT checked").
 
 ### API: `backend/dashboard_app.py`
 

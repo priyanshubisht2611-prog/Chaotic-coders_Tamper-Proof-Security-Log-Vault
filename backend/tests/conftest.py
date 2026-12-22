@@ -21,6 +21,7 @@ _SESSION_DIR = tempfile.mkdtemp(prefix="sentinel-tests-")
 atexit.register(shutil.rmtree, _SESSION_DIR, True)
 os.environ["SENTINEL_DATA_DIR"] = _SESSION_DIR
 os.environ.pop("SENTINEL_API_KEYS_FILE", None)
+os.environ.pop("SENTINEL_CONTRACT_ADDRESS", None)
 
 import config  # noqa: E402  (must come after SENTINEL_DATA_DIR is set)
 

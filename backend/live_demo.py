@@ -155,15 +155,26 @@ def _files_to_archive():
 
 def _anchored_tip():
     """(first window id after every window anchored on-chain, lastWindowHash of
-    the newest batch). (0, None) if nothing is anchored or the chain is offline."""
-    client, _ = chain_client.get_client()
+    the newest batch). (0, None) if nothing is anchored, or if no contract is
+    configured at all (a local-only vault).
+
+    Raises ChainError if a contract IS configured but cannot be read. Without
+    the chain, the reset would have to guess the run's last window hash from
+    the local records; if the newest anchored record had been deleted, the
+    guess is wrong and the new run could never be anchored."""
+    client, reason = chain_client.get_client()
     if client is None:
+        if chain_client.contract_expected():
+            raise chain_client.ChainError(
+                f"Refusing to reset: a contract is configured but the chain is unavailable ({reason}). "
+                "Start the node (or fix SENTINEL_RPC_URL) and try again.")
         return 0, None
     try:
         batches = client.anchored_batches()
-    except Exception as e:  # chain trouble must not block a reset; local ids still count
-        print(f"[live_demo] could not read on-chain batches during reset: {chain_client.safe_message(e)}")
-        return 0, None
+    except Exception as e:
+        raise chain_client.ChainError(
+            f"Refusing to reset: could not read the anchored batches ({chain_client.safe_message(e)}). "
+            "Try again when the chain answers.") from None
     if not batches:
         return 0, None
     newest = max(batches, key=lambda b: int(b["last_window_id"]))
@@ -214,6 +225,8 @@ def archive_and_reset():
     """Move the data folder contents (except KEEP_ON_RESET) into
     ARCHIVE_DIR/<UTC timestamp>/ and start a fresh, consistent vault: empty
     logs.txt, empty hash_chain.json and a hash_state.json at byte 0.
+    Refuses (chain_client.ChainError, nothing moved) when a contract is
+    configured but the chain cannot be read.
 
     Window ids do NOT restart at 0: the archived run's id range is recorded in
     archived_runs.json and new windows continue after it, so they never collide
@@ -226,6 +239,9 @@ def archive_and_reset():
     stays in the report, because a reset must never hide tampering.
     Evidence is moved, never deleted. Returns {"archived_to": path}."""
     config.ensure_data_dir()
+    # Network calls, done before creating anything or taking the locks.
+    # Raises ChainError (nothing is moved) if a configured chain is unavailable.
+    after_anchors, anchored_last_hash = _anchored_tip()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     target = os.path.join(ARCHIVE_DIR, stamp)
     suffix = 1
@@ -233,7 +249,6 @@ def archive_and_reset():
         target = os.path.join(ARCHIVE_DIR, f"{stamp}-{suffix}")
         suffix += 1
     os.makedirs(target)
-    after_anchors, anchored_last_hash = _anchored_tip()   # network calls: done before taking the locks
 
     # Same lock order everywhere that needs both: chain first, then log.
     with state_io.locked(CHAIN_FILE), state_io.locked(LOG_FILE):
@@ -330,7 +345,11 @@ def main():
     print(f" Data folder: {config.DATA_DIR}")
 
     heading("STEP 0: archiving the previous vault and starting fresh")
-    print(f"  Previous files moved to {archive_and_reset()['archived_to']} (nothing deleted).")
+    try:
+        print(f"  Previous files moved to {archive_and_reset()['archived_to']} (nothing deleted).")
+    except chain_client.ChainError as e:
+        print(f"  {e}")
+        return 1
 
     client, reason = chain_client.get_client()
 

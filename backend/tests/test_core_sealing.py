@@ -11,6 +11,7 @@ import pytest
 
 from test_core_support import read_chain, reload_core, seal, vault  # noqa: F401  (sets sys.path)
 
+import chain_client  # noqa: E402
 import state_io  # noqa: E402
 import vault_hash  # noqa: E402
 
@@ -370,6 +371,7 @@ def test_removing_archived_runs_file_does_not_hide_anchored_windows(vault):
 
 
 def test_archive_moves_the_data_folder_but_keeps_what_must_survive(vault):
+    vault.use_chain()                       # deployment.json below: a reset then needs the chain
     seal(vault, "x")
     keep = ("api_keys.json", "audit_log.jsonl", "pending_approvals.json", "fcm_tokens.json", "deployment.json")
     for name in keep + ("cloud_sync_state.json", "some_other_state.json"):
@@ -383,6 +385,24 @@ def test_archive_moves_the_data_folder_but_keeps_what_must_survive(vault):
         assert os.path.exists(os.path.join(archived, name)), name
     assert not os.path.exists(os.path.join(vault.data_dir, "some_other_state.json"))
     assert not any(n.endswith(".lock") for n in os.listdir(archived))
+
+
+def test_reset_is_refused_while_a_configured_chain_is_unavailable(vault, monkeypatch):
+    """Regression: offline, the reset guessed the run's last window hash from the
+    local records. After the newest anchored record was deleted the guess was
+    wrong, so the new run could never be anchored."""
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w}")
+    fake.anchor_pending(read_chain(vault))
+    vault.live_demo.attack_delete_window(2)
+    with open(vault.config.DEPLOYMENT_FILE, "w") as f:
+        f.write('{"address": "0x5fbdb2315678afecb367f032d93f642f64180aa3", "chain_id": 31337}')
+    monkeypatch.setattr(chain_client, "get_client", lambda: (None, "Cannot reach the node"))
+    with pytest.raises(chain_client.ChainError, match="Refusing to reset"):
+        vault.live_demo.archive_and_reset()
+    assert not os.path.exists(vault.config.ARCHIVE_DIR)     # nothing was moved
+    assert [e["window_id"] for e in read_chain(vault)] == [0, 1]
 
 
 def test_two_resets_in_the_same_instant_get_separate_folders(vault):

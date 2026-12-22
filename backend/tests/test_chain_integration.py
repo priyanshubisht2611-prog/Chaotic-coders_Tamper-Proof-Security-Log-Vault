@@ -205,6 +205,30 @@ def test_get_client_rejects_wrong_chain_missing_code_and_old_contracts(client, d
     assert c is None and "not a LogVault v2 contract" in reason
 
 
+def test_pinned_contract_survives_a_deleted_or_repointed_deployment_file(client, data_dir, monkeypatch):
+    """Review finding: deleting deployment.json made the vault look 'not deployed'
+    (deleted windows went unreported), and pointing it at a contract the
+    attacker deployed made rewritten logs verify. SENTINEL_CONTRACT_ADDRESS,
+    kept outside the data folder, stops both."""
+    entries, _ = make_chain(2)
+    client.anchor_pending(entries)
+    monkeypatch.setattr(config, "CONTRACT_ADDRESS", client.address)
+
+    os.remove(config.DEPLOYMENT_FILE)
+    pinned, reason = chain_client.get_client()
+    assert pinned is not None and pinned.address == client.address, reason
+    assert states(pinned.check_windows({})) == {0: MISSING_LOCALLY, 1: MISSING_LOCALLY}
+
+    # The attacker's own contract, deployed from another account of the node.
+    w3 = client.w3
+    artifact = chain_client.load_artifact()
+    factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"])
+    receipt = chain_client.send_transaction(w3, w3.eth.accounts[1], factory.constructor())
+    state_io.write_json(config.DEPLOYMENT_FILE, {"address": receipt["contractAddress"], "chain_id": 31337})
+    repointed, reason = chain_client.get_client()
+    assert repointed is None and "SENTINEL_CONTRACT_ADDRESS pins" in reason
+
+
 def test_deploy_refuses_to_orphan_existing_anchors(client):
     client.anchor_pending(make_chain(1)[0])
     with pytest.raises(ChainError, match="--force"):

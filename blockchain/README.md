@@ -97,6 +97,16 @@ python blockchain/verify_onchain.py  # exit 0 = nothing TAMPERED or MISSING
 anchors unless you pass `--force` (the old anchors stay on chain, but the
 backend would stop looking at them).
 
+**Pin the contract** for any vault you rely on: `export
+SENTINEL_CONTRACT_ADDRESS=<address printed by deploy.py>` (in the service's
+environment, not in the data folder). `deployment.json` lives in the data
+folder, so whoever can write that folder could delete it (the vault then looks
+"not deployed" and deleted windows go unreported) or point it at a contract they
+deployed themselves (rewritten logs then verify). With the pin, `get_client()`
+uses the pinned address even without `deployment.json`, refuses a
+`deployment.json` that names another address, and `deploy.py` refuses to
+deploy at all (unset the pin to deploy a new contract on purpose).
+
 Exit codes of `anchor_to_chain.py` / `verify_onchain.py`: `0` ok, `1` refused or
 tampering found, `2` chain or contract not reachable.
 
@@ -108,6 +118,7 @@ tampering found, `2` chain or contract not reachable.
 | `SENTINEL_RPC_URL` | `http://127.0.0.1:8545` | JSON-RPC endpoint |
 | `SENTINEL_CHAIN_ID` | unset | if set, refuse to talk to any other chain |
 | `SENTINEL_ANCHOR_PRIVATE_KEY` | unset | key that signs deploy/anchor transactions |
+| `SENTINEL_CONTRACT_ADDRESS` | unset | the contract to verify against, pinned outside the data folder |
 
 Without `SENTINEL_ANCHOR_PRIVATE_KEY` the first unlocked account of the node is
 used, **only** on local dev chains (31337 / 1337). Never commit a real key; put

@@ -89,8 +89,12 @@ Window `status` values:
 | `PENDING_ANCHOR` | matches its local seal, but is not anchored on-chain yet (or the chain is offline) |
 
 When the chain is offline, `chain.connected` is false, `chain.reason` explains why,
-and windows are checked against local seals only (`INTACT` / `TAMPERED` / `PENDING_ANCHOR`
-with `anchored: false`). The response is still 200.
+and windows are checked against local seals only (`TAMPERED` / `PENDING_ANCHOR`
+with `anchored: false`; never `INTACT`, and a deleted anchored window cannot be
+seen). If a contract is configured (`SENTINEL_CONTRACT_ADDRESS` or
+`deployment.json`), `chain.reason` then starts with
+`Contract configured but unavailable, anchors NOT checked:`, which is an error,
+not a normal local-only vault. The response is still 200.
 
 ### POST /api/simulate-attack  (demo mode only)
 Body `{"window_id": 3}` (optional; default: the newest INTACT window).

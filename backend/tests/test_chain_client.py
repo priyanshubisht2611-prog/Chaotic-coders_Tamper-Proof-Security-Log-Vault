@@ -147,6 +147,37 @@ class TestGetClientReasons:
         assert client is None
         assert "Cannot reach" in reason and "127.0.0.1:9" in reason
 
+    def test_deployment_file_must_match_the_pinned_contract(self, data_dir, monkeypatch):
+        """Review finding: deployment.json is in the data folder, so an attacker
+        could point it at a contract of their own; the pin outside wins."""
+        (data_dir / "deployment.json").write_text(json.dumps(
+            {"address": "0x8464135c8f25da09e49bc8782676a84730c318bc", "chain_id": 31337}))
+        monkeypatch.setattr(config, "CONTRACT_ADDRESS", "0x5fbdb2315678afecb367f032d93f642f64180aa3")
+        monkeypatch.setattr(config, "RPC_URL", "http://127.0.0.1:9")   # refused before any network call
+        client, reason = chain_client.get_client()
+        assert client is None and "SENTINEL_CONTRACT_ADDRESS pins" in reason
+
+    def test_invalid_pin(self, data_dir, monkeypatch):
+        monkeypatch.setattr(config, "CONTRACT_ADDRESS", "0x1234")
+        client, reason = chain_client.get_client()
+        assert client is None and "SENTINEL_CONTRACT_ADDRESS is not a valid address" in reason
+
+    def test_contract_expected(self, data_dir, monkeypatch):
+        assert chain_client.contract_expected() is False
+        monkeypatch.setattr(config, "CONTRACT_ADDRESS", "0x5fbdb2315678afecb367f032d93f642f64180aa3")
+        assert chain_client.contract_expected() is True
+        monkeypatch.setattr(config, "CONTRACT_ADDRESS", None)
+        (data_dir / "deployment.json").write_text("{}")
+        assert chain_client.contract_expected() is True
+
+    def test_deploy_never_replaces_a_pinned_contract(self, data_dir, monkeypatch):
+        import deploy
+        monkeypatch.setattr(config, "CONTRACT_ADDRESS", "0x5fbdb2315678afecb367f032d93f642f64180aa3")
+        monkeypatch.setattr(config, "RPC_URL", "http://127.0.0.1:9")   # would fail if reached
+        with pytest.raises(chain_client.ChainError, match="SENTINEL_CONTRACT_ADDRESS pins"):
+            deploy.deploy(force=True)
+        assert not (data_dir / "deployment.json").exists()
+
     def test_without_web3(self, monkeypatch):
         monkeypatch.setattr(chain_client, "Web3", None)
         client, reason = chain_client.get_client()

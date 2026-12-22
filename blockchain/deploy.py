@@ -66,6 +66,12 @@ def checked_address(address):
 
 def deploy(anchorer=None, force=False):
     """Deploy the contract and write the deployment file. Returns the record."""
+    if config.CONTRACT_ADDRESS:
+        # A pinned contract is never replaced from here, not even when
+        # deployment.json is missing: that file is in the (untrusted) data folder.
+        raise ChainError(
+            f"SENTINEL_CONTRACT_ADDRESS pins the contract {config.CONTRACT_ADDRESS}. To deploy a new "
+            "one, unset it, deploy, then pin the new address.")
     anchorer = checked_address(anchorer) if anchorer else None
     ensure_artifact()
     w3 = chain_client.connect_web3()

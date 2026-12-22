@@ -43,6 +43,9 @@ PENDING_ANCHOR = "PENDING_ANCHOR"
 
 # Prefix of chain.reason messages about unreadable local state files.
 LOCAL_VAULT_ERROR = "Local vault error:"
+# Prefix of chain.reason when a contract is configured but cannot be used: the
+# anchors were NOT checked, so MISSING windows cannot be seen (verify.py exits 2).
+CHAIN_UNAVAILABLE = "Contract configured but unavailable, anchors NOT checked:"
 
 
 def _utc_now_iso():
@@ -410,6 +413,8 @@ def get_report():
 
     windows.sort(key=lambda row: row["window_id"])
     if checks is None:
+        if chain_client.contract_expected():
+            reason = f"{CHAIN_UNAVAILABLE} {reason}"
         problems.insert(0, reason)
     chain_info["reason"] = "; ".join(p for p in problems if p) or None
 

@@ -7,7 +7,10 @@ TAMPERED for untouched logs).
 
 Run:  python backend/verify.py
 Exit code: 0 if nothing is TAMPERED or MISSING, 1 otherwise (also 1 when a state
-file is unreadable). Usable in scripts and CI.
+file is unreadable), 2 when a contract is configured (SENTINEL_CONTRACT_ADDRESS
+or deployment.json) but the chain cannot be checked: then deleted anchored
+windows cannot be seen, so "nothing found" would be misleading. Usable in
+scripts and CI.
 """
 import sys
 
@@ -49,10 +52,13 @@ def format_report(report):
 
 
 def exit_code(report):
-    """1 if a window is TAMPERED or MISSING or a state file is unreadable, else 0."""
+    """1 if a window is TAMPERED or MISSING or a state file is unreadable;
+    else 2 if the configured contract could not be checked; else 0."""
+    reason = report["chain"]["reason"] or ""
     bad = [w for w in report["windows"] if w["status"] in BAD_STATUSES]
-    unreadable = verification_core.LOCAL_VAULT_ERROR in (report["chain"]["reason"] or "")
-    return 1 if bad or unreadable else 0
+    if bad or verification_core.LOCAL_VAULT_ERROR in reason:
+        return 1
+    return 2 if verification_core.CHAIN_UNAVAILABLE in reason else 0
 
 
 def main():

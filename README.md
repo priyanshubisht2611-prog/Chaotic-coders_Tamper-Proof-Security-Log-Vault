@@ -209,7 +209,8 @@ With `bash scripts/dev.sh` running and the two admin keys created:
    changes one line of a window (`POST /api/simulate-attack`); that window becomes
    `TAMPERED` with the reason "Log lines changed since anchoring", the others stay
    `INTACT`. The same check from the command line (exit code 1 while anything is
-   `TAMPERED` or `MISSING`):
+   `TAMPERED` or `MISSING`, 2 when a contract is configured but the chain cannot
+   be reached):
 
    ```bash
    SENTINEL_DATA_DIR=data/dev backend/.venv/Scripts/python.exe backend/verify.py   # bin/python on macOS/Linux
@@ -261,6 +262,7 @@ likely to change:
 | `SENTINEL_DEMO_MODE` | `0` | `1` enables `POST /api/simulate-attack` |
 | `SENTINEL_RPC_URL` / `SENTINEL_CHAIN_ID` | `http://127.0.0.1:8545` / unset | chain endpoint and expected chain id |
 | `SENTINEL_ANCHOR_PRIVATE_KEY` | unset | anchoring key; unset = first account of a local dev node |
+| `SENTINEL_CONTRACT_ADDRESS` | unset | pins the LogVault address outside the data folder (recommended for any vault you rely on) |
 | `SENTINEL_API_KEYS_FILE` | `<data>/api_keys.json` | hashed API keys (`manage_keys.py add/list/rotate/remove`) |
 | `SENTINEL_HOST` / `SENTINEL_PORT` | `127.0.0.1` / `5000` | API address |
 

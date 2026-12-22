@@ -53,6 +53,11 @@ RPC_URL = os.environ.get("SENTINEL_RPC_URL", "http://127.0.0.1:8545")
 # first unlocked account of a local development node (Hardhat) is used.
 ANCHOR_PRIVATE_KEY = os.environ.get("SENTINEL_ANCHOR_PRIVATE_KEY") or None
 EXPECTED_CHAIN_ID = int(os.environ["SENTINEL_CHAIN_ID"]) if os.environ.get("SENTINEL_CHAIN_ID") else None
+# The LogVault address to verify against, pinned OUTSIDE the data folder.
+# deployment.json is in the data folder, so whoever can edit that folder could
+# delete it (the chain then looks "not deployed") or point it at a contract of
+# their own. With this set, get_client() refuses any other address.
+CONTRACT_ADDRESS = os.environ.get("SENTINEL_CONTRACT_ADDRESS") or None
 CONTRACT_ARTIFACT = os.path.join(
     BLOCKCHAIN_DIR, "artifacts", "contracts", "LogVault.sol", "LogVault.json"
 )

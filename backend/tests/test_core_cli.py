@@ -131,3 +131,14 @@ def test_live_demo_twice_on_the_same_chain(vault, capsys):
     assert "Baseline: window 3 INTACT, window 4 INTACT, window 5 INTACT" in out
     assert "window 3 is TAMPERED, by comparison with the on-chain anchor" in out
     assert "deleted window 5 was caught as MISSING" in out
+
+
+def test_verify_exits_2_when_a_configured_chain_is_unavailable(vault, capsys):
+    """Review finding: with deployment.json present but the chain unreachable,
+    verify.py fell back to local seals and exited 0, so deleted anchored
+    windows went unreported."""
+    seal(vault, "w0")
+    with open(vault.config.DEPLOYMENT_FILE, "w") as f:
+        f.write('{"address": "0x5fbdb2315678afecb367f032d93f642f64180aa3", "chain_id": 31337}')
+    assert vault.verify.main() == 2
+    assert "Contract configured but unavailable, anchors NOT checked" in capsys.readouterr().out

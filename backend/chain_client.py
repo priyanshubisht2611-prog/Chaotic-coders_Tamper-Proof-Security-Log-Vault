@@ -496,26 +496,54 @@ class ChainClient:
             expected_prev = vault_hash.from_bytes32(entry["window_hash"])
 
 
+def contract_expected():
+    """True if a contract is configured (SENTINEL_CONTRACT_ADDRESS is set, or
+    deployment.json exists), so a missing chain is an error, not a local-only vault."""
+    return bool(config.CONTRACT_ADDRESS) or os.path.exists(config.DEPLOYMENT_FILE)
+
+
+def _contract_location():
+    """(checksum address, chain id or None, deploy block) of the contract to use,
+    or raise ChainError. SENTINEL_CONTRACT_ADDRESS, when set, wins: deployment.json
+    may then only confirm it (it lives in the data folder, which is not trusted)."""
+    deployment = state_io.read_json(config.DEPLOYMENT_FILE)
+    pinned = config.CONTRACT_ADDRESS
+    if pinned:
+        if not Web3.is_address(pinned):
+            raise ChainError("SENTINEL_CONTRACT_ADDRESS is not a valid address")
+        pinned = Web3.to_checksum_address(pinned)
+    if not deployment:
+        if pinned:
+            return pinned, None, 0
+        raise ChainError("Contract not deployed yet. Run: python blockchain/deploy.py")
+    try:
+        address = Web3.to_checksum_address(deployment["address"])
+        deployed_chain = int(deployment["chain_id"])
+        deploy_block = int(deployment.get("deploy_block", 0))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ChainError(f"{config.DEPLOYMENT_FILE} is invalid. Redeploy with: python blockchain/deploy.py") from None
+    if pinned and address != pinned:
+        raise ChainError(
+            f"{config.DEPLOYMENT_FILE} points at {address}, but SENTINEL_CONTRACT_ADDRESS pins {pinned}; "
+            "refusing to verify against a contract that is not pinned")
+    return address, deployed_chain, deploy_block
+
+
 def get_client():
     """Return (ChainClient, None) when the chain and a deployed contract are
     reachable, else (None, "human-readable reason"). Never raises.
 
-    Reads config.DEPLOYMENT_FILE ({address, chain_id, deploy_block, ...}
-    written by blockchain/deploy.py) and checks that the node is that chain and
+    The contract is SENTINEL_CONTRACT_ADDRESS if set (see config.py), else the
+    one in config.DEPLOYMENT_FILE ({address, chain_id, deploy_block, ...}
+    written by blockchain/deploy.py). Checks that the node is that chain and
     that a LogVault v2 contract really lives at the address."""
     if Web3 is None:
         return None, "web3 is not installed. Run: pip install -r blockchain/requirements.txt"
     try:
-        deployment = state_io.read_json(config.DEPLOYMENT_FILE)
-        if not deployment:
-            return None, "Contract not deployed yet. Run: python blockchain/deploy.py"
-        try:
-            address = Web3.to_checksum_address(deployment["address"])
-            deployed_chain = int(deployment["chain_id"])
-        except (KeyError, TypeError, ValueError):
-            return None, f"{config.DEPLOYMENT_FILE} is invalid. Redeploy with: python blockchain/deploy.py"
-
+        address, deployed_chain, deploy_block = _contract_location()
         w3 = connect_web3()
+        if deployed_chain is None:
+            deployed_chain = w3.eth.chain_id
         if w3.eth.chain_id != deployed_chain:
             return None, (f"The node is chain {w3.eth.chain_id} but the contract was deployed on chain "
                           f"{deployed_chain}. Point SENTINEL_RPC_URL at the right node or redeploy.")
@@ -535,8 +563,7 @@ def get_client():
             account, signer_error = signing_account(w3), None
         except ChainError as e:
             account, signer_error = None, str(e)
-        client = ChainClient(w3, contract, account, int(deployment.get("deploy_block", 0)),
-                             signer_error=signer_error)
+        client = ChainClient(w3, contract, account, deploy_block, signer_error=signer_error)
         return client, None
     except ChainError as e:
         return None, safe_message(e)
