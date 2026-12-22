@@ -118,6 +118,9 @@ def recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENE
     where the change happened. Searching for the seal at another offset would
     name only that window, but would also accept a forged line inserted
     BETWEEN two windows, because every window still matches somewhere.
+    The one exception is a gap in the window ids: the lines of the removed
+    record(s) are still in logs.txt, so the next window's lines are looked for
+    after them. The gap itself is reported (MISSING, or "Chain broken").
 
     first_id: the id the first window must have (0, or the id after the last
     archived run). first_previous: the previous_hash the first window must have
@@ -133,6 +136,7 @@ def recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENE
         valid_id = isinstance(raw_id, int) and not isinstance(raw_id, bool)
         w = LocalWindow(entry, raw_id if valid_id else expected_id)
         out.append(w)
+        after_gap = valid_id and raw_id > expected_id       # earlier record(s) removed
         expected_id = w.window_id + 1
         before, previous = previous, w
         if not isinstance(entry, dict):
@@ -150,6 +154,11 @@ def recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENE
             continue
 
         window_lines = all_lines[position: position + n]
+        if after_gap and not vault_hash.matches_seal(entry, window_lines):
+            found = _find_window(entry, all_lines, position)
+            if found is not None:
+                position = found
+                window_lines = all_lines[position: position + n]
         position += n
         try:
             if n > 0 and not window_lines:
@@ -189,6 +198,15 @@ def recompute_local(chain, all_lines, first_id=0, first_previous=vault_hash.GENE
         elif w.window_id != before.window_id + 1:
             w.broken = f"window id jumps from {before.window_id} to {w.window_id} (a record was removed)"
     return out
+
+
+def _find_window(entry, all_lines, start):
+    """First line index >= start where the lines of `entry` reproduce its seal, or None."""
+    n = int(entry.get("num_lines", 0))
+    for offset in range(start, len(all_lines) - n + 1):
+        if vault_hash.matches_seal(entry, all_lines[offset: offset + n]):
+            return offset
+    return None
 
 
 def _judge_malformed(w, anchored_hash=None, batch_id=None):

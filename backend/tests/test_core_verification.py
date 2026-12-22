@@ -113,6 +113,16 @@ def test_deleted_local_record_is_missing(vault):
     assert report["summary"]["missing"] == 1
 
 
+def test_deleted_middle_record_is_missing_and_later_windows_stay_intact(vault):
+    """The deleted record's lines are still in logs.txt: after the id gap the
+    verifier looks for window 2's lines behind them instead of calling it TAMPERED."""
+    three_windows(vault)
+    vault.use_chain().anchor_pending(read_chain(vault))
+    chain = read_chain(vault)
+    write_chain(vault, [chain[0], chain[2]])
+    assert vault.statuses() == [(0, "INTACT"), (1, "MISSING"), (2, "INTACT")]
+
+
 def test_window_whose_log_lines_are_gone_is_missing(vault):
     three_windows(vault)
     vault.use_chain().anchor_pending(read_chain(vault))

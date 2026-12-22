@@ -144,7 +144,10 @@ public `/api/status` route.
   window and every later window TAMPERED, because their lines moved; the first
   TAMPERED window is where the change happened. (An earlier version searched for
   each window's seal at a shifted offset to name only one window, but that also
-  accepted a forged line inserted *between* two windows.) A seal that is not
+  accepted a forged line inserted *between* two windows.) The one exception is
+  a gap in the window ids: the deleted record is reported (`MISSING`, or "Chain
+  broken" offline), and the next window's lines are looked for behind the
+  deleted window's lines, which are still in `logs.txt`. A seal that is not
   valid hex is reported as TAMPERED, not a crash.
 - Neither `num_lines` nor `previous_hash` is part of the Merkle leaf (leaf =
   window id + window hash). The window hash itself commits to `previous_hash`,

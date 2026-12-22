@@ -10,9 +10,11 @@ available, the new windows are then anchored on-chain.
 Design notes (why it works this way):
 - hash_chain.json is the source of truth. The number of lines already sealed
   is the sum of "num_lines" over the chain, exactly how the verifier walks
-  logs.txt. hash_state.json is only a cache; if it disagrees with the chain
-  (e.g. after a reset) it is repaired instead of trusted, so new logs are
-  never skipped and window ids never jump.
+  logs.txt (if lines were deleted or inserted before the newest window, the
+  sealer finds where that window's lines are now, so new logs are never
+  skipped or sealed twice). hash_state.json is only a cache and is repaired
+  when it lags behind the chain, but it never lowers the next window id: if it
+  remembers windows whose records were deleted, their ids are not reused.
 - Window ids are never reused, not even after archive_and_reset(): the
   on-chain anchors of the archived windows stay on the blockchain forever, so
   a new window 0 would collide with the old anchor 0. archived_runs.json
@@ -162,8 +164,8 @@ def save_chain(chain):
 
 
 def load_state():
-    """Where the last seal stopped: byte position in logs.txt and next window id.
-    This is a cache of what hash_chain.json says (see reconcile_state)."""
+    """Where the last seal stopped: byte position in logs.txt, next window id and
+    the last window hash. A cache of what hash_chain.json says (see reconcile_state)."""
     return state_io.read_json(STATE_FILE, default=dict(EMPTY_STATE))
 
 
@@ -199,36 +201,112 @@ def read_new_lines(last_position):
     return lines, last_position + len(data)
 
 
-def _offset_after_lines(n_lines):
-    """Byte offset just after the first `n_lines` complete lines of logs.txt
-    (or the end of the complete part if the file has fewer lines)."""
+def _complete_lines():
+    """The complete lines of logs.txt (a line still being written is left out)."""
     if not os.path.exists(LOG_FILE):
-        return 0
+        return []
     with open(LOG_FILE, "rb") as f:
-        data = _complete_part(f.read())
+        return vault_hash.split_log_lines(_complete_part(f.read()))
+
+
+def _byte_length(lines):
+    """Number of bytes `lines` take up in logs.txt."""
+    return sum(len(vault_hash.encode_log_text(line)) for line in lines)
+
+
+def _num_lines(entry):
+    try:
+        return max(int(entry.get("num_lines", 0)), 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _window_fits(entry, lines, start):
+    """True if lines[start:start + num_lines] reproduce the seal of `entry`."""
+    n = _num_lines(entry)
+    window = lines[start:start + n]
+    return start >= 0 and len(window) == n and vault_hash.matches_seal(entry, window)
+
+
+def _line_index_at(lines, position):
+    """Index of the line that starts at byte `position`, or None if no line does."""
     offset = 0
-    for _ in range(n_lines):
-        nl = data.find(b"\n", offset)
-        if nl < 0:
-            break
-        offset = nl + 1
-    return offset
+    for index, line in enumerate(lines):
+        if offset == position:
+            return index
+        offset += len(vault_hash.encode_log_text(line))
+    return len(lines) if offset == position else None
+
+
+def _sealed_line_count(chain, lines, cached_position=None):
+    """(how many lines at the start of `lines` are already sealed, warning or None).
+
+    The sealed part ends right after the newest window's lines, which must
+    reproduce its seal there. Normally that is where hash_state.json stopped
+    (cached_position) and also after sum(num_lines) lines. If lines were
+    deleted or inserted before the newest window, neither fits any more: new
+    honest lines would be skipped, or sealed lines sealed again. Then we look
+    for where the newest window's lines are now."""
+    expected = sum(_num_lines(e) for e in chain)
+    if not chain or not isinstance(chain[-1], dict):
+        return expected, None
+    newest = chain[-1]
+    n = _num_lines(newest)
+    cached = _line_index_at(lines, cached_position) if _is_int(cached_position) else None
+    for end in (cached, expected):
+        if end is not None and (n == 0 or _window_fits(newest, lines, end - n)):
+            return end, None
+    first = (newest.get("lines") or [None])[0]       # cheap filter before hashing
+    for start in range(len(lines) - n, -1, -1):
+        if first is not None and vault_hash.display_line(vault_hash.canonical_line(lines[start])) != first:
+            continue
+        if _window_fits(newest, lines, start):
+            return start + n, (f"lines were deleted or inserted before window {newest.get('window_id')}; "
+                               "new lines are taken from after its sealed lines. Run backend/verify.py.")
+    return expected, (f"the log lines of window {newest.get('window_id')} were changed or deleted, so it is "
+                      f"unclear which lines are new; lines after line {expected} are sealed next. "
+                      "Run backend/verify.py.")
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def reconcile_state(chain, state):
-    """Derive the correct state from the chain and warn if hash_state.json was stale.
+    """The state to seal from: {"last_position", "next_window_id", "last_window_hash"}.
 
-    The chain says how many lines are sealed and which id comes next; byte
-    positions are recomputed from logs.txt, so an edited line or a reset can
-    no longer make the sealer skip new logs or reuse an old window id."""
-    sealed_lines = sum(int(e.get("num_lines", 0)) for e in chain)
+    hash_chain.json is the source of truth for how many lines are sealed and
+    which id comes next; hash_state.json is a cache and is repaired when it is
+    stale. One exception: the cache never lowers the next window id. If it
+    remembers MORE windows than hash_chain.json holds, records were deleted.
+    Their ids may already be anchored, and their lines are sealed, so the
+    sealer continues after them (and links to the deleted window's hash) instead
+    of reusing the id and sealing the lines again."""
+    state = state if isinstance(state, dict) else {}
+    cached_next, cached_position = state.get("next_window_id"), state.get("last_position")
+    ids = [e["window_id"] for e in chain if isinstance(e, dict) and _is_int(e.get("window_id"))]
+    next_id = max(ids + [first_window_id() - 1]) + 1
+    lines = _complete_lines()
+    # The cached position counts only if the cache was written after the newest seal.
+    count, warning = _sealed_line_count(chain, lines, cached_position if cached_next == next_id else None)
+    if warning:
+        print(f"[hash_windows] WARNING: {warning}")
     expected = {
-        "last_position": _offset_after_lines(sealed_lines),
-        "next_window_id": (chain[-1]["window_id"] + 1) if chain else first_window_id(),
+        "last_position": _byte_length(lines[:count]),
+        "next_window_id": next_id,
+        "last_window_hash": get_last_hash(chain),
     }
-    if state != expected:
-        print(f"[hash_windows] hash_state.json was out of sync ({state}); "
-              f"resynced from hash_chain.json to {expected}.")
+    if _is_int(cached_next) and cached_next > next_id:
+        print(f"[hash_windows] WARNING: hash_state.json remembers windows up to {cached_next - 1}, but "
+              f"hash_chain.json ends before that: window records were deleted. Their ids are not reused. "
+              "Run backend/verify.py.")
+        expected["next_window_id"] = cached_next
+        if _is_int(cached_position) and expected["last_position"] <= cached_position <= _byte_length(lines):
+            expected["last_position"] = cached_position
+        if _is_hash(state.get("last_window_hash")):
+            expected["last_window_hash"] = state["last_window_hash"]
+    if any(state.get(k) != expected[k] for k in ("last_position", "next_window_id")):
+        print(f"[hash_windows] hash_state.json was out of sync ({state}); resynced to {expected}.")
     return expected
 
 
@@ -245,7 +323,7 @@ def seal_once():
             return None
 
         window_id = state["next_window_id"]
-        previous_hash = get_last_hash(chain)
+        previous_hash = state["last_window_hash"]
         now = utc_now_iso()
         entry = {
             "window_id": window_id,
@@ -262,7 +340,8 @@ def seal_once():
         }
         chain.append(entry)
         save_chain(chain)
-        save_state({"last_position": new_position, "next_window_id": window_id + 1})
+        save_state({"last_position": new_position, "next_window_id": window_id + 1,
+                    "last_window_hash": entry["window_hash"]})
         return entry
 
 

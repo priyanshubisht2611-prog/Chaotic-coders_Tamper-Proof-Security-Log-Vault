@@ -112,3 +112,16 @@ def test_after_reset_of_a_never_anchored_run_both_runs_are_anchored(vault, monke
     seal(vault, "run3 w4")
     assert vault.hash_windows.anchor_new_windows() == "anchored windows [4] in batch 1"
     assert report(vault)[0] == [(4, "INTACT")]
+
+
+def test_deleting_the_newest_anchored_record_does_not_block_anchoring(vault, monkeypatch):
+    """Regression: the next seal reused id 2, sealed its lines again, showed
+    TAMPERED and every later anchoring attempt was refused."""
+    go_online(vault, monkeypatch)
+    for w in range(3):
+        seal(vault, f"w{w} a", f"w{w} b")
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [0, 1, 2] in batch 0"
+    vault.live_demo.attack_delete_window(2)
+    assert seal(vault, "w3 a")["window_id"] == 3
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [3] in batch 1"
+    assert report(vault)[0] == [(0, "INTACT"), (1, "INTACT"), (2, "MISSING"), (3, "INTACT")]

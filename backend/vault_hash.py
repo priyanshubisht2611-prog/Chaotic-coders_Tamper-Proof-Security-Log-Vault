@@ -104,6 +104,15 @@ def entry_version(entry):
     return int(entry.get("hash_version", 1))
 
 
+def matches_seal(entry, lines):
+    """True if `lines` reproduce the sealed window_hash of the hash_chain.json
+    record `entry` (False for a malformed record)."""
+    try:
+        return window_hash(entry.get("previous_hash"), lines, version=entry_version(entry)) == entry.get("window_hash")
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def to_bytes32(hex_hash):
     """'abc…' or '0xabc…' (64 hex chars) -> 32 raw bytes, for contract calls."""
     h = hex_hash[2:] if hex_hash.startswith(("0x", "0X")) else hex_hash

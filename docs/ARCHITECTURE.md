@@ -49,8 +49,12 @@ Every read-modify-write goes through `state_io`: atomic writes (temp file +
 Takes the complete lines appended since the last window and appends a record
 `{window_id, timestamp, window_start, window_end, num_lines, lines, previous_hash,
 window_hash, hash_version: 2}` to `hash_chain.json`. The chain file is the source
-of truth (lines already sealed = sum of `num_lines`); `hash_state.json` is a cache
-that is repaired from it. Window ids are never reused, also not after a reset
+of truth (lines already sealed = sum of `num_lines`, or wherever the newest
+window's lines are now if lines were deleted or inserted before it);
+`hash_state.json` (byte position, next id, last window hash) is a cache that is
+repaired when it lags behind the chain. It never lowers the next id: when it
+remembers windows whose records were deleted, the sealer continues after them
+and links to the deleted window's hash. Window ids are never reused, also not after a reset
 (`archived_runs.json` records each archived run's id range), and the hash chain
 does not restart: the first window after a reset links to the archived run's last
 window hash (`last_window_hash` in `archived_runs.json`), because the contract's
@@ -100,7 +104,9 @@ chain, the logs and `archived_runs.json`, recomputes every window from the
 current lines (windows are consecutive slices of `logs.txt`, read at fixed
 positions: a deleted or inserted line also marks every later window TAMPERED,
 because a search for shifted windows would accept a line forged between two
-windows), checks the chain
+windows; only after a gap in the window ids, i.e. a deleted record that is
+reported itself, are the next window's lines looked for behind the deleted
+window's lines), checks the chain
 structure (the first window at the expected id, linked to the genesis hash or,
 after a reset, to the archived run's last window hash; consecutive ids;
 `previous_hash` links) and,

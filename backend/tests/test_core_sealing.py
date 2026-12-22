@@ -125,12 +125,69 @@ def test_half_written_line_is_not_sealed_until_complete(vault):
     assert vault.statuses() == [(0, "PENDING_ANCHOR"), (1, "PENDING_ANCHOR")]
 
 
-def test_stale_state_after_reset_does_not_skip_new_logs(vault):
-    """hash_state.json left over from an earlier run (the old reset bug)."""
+def test_stale_state_position_does_not_skip_new_logs(vault):
+    """hash_state.json points past the end of logs.txt (e.g. logs.txt was
+    emptied): the new lines are still sealed. Its higher window id is kept,
+    because the ids it remembers may already be anchored."""
     state_io.write_json(vault.config.STATE_FILE, {"last_position": 10000, "next_window_id": 7})
     entry = seal(vault, "first line after reset")
-    assert entry["window_id"] == 0 and entry["lines"] == ["first line after reset"]
-    assert state_io.read_json(vault.config.STATE_FILE)["next_window_id"] == 1
+    assert entry["window_id"] == 7 and entry["lines"] == ["first line after reset"]
+    assert state_io.read_json(vault.config.STATE_FILE)["next_window_id"] == 8
+
+
+def test_deleting_the_newest_anchored_record_never_reuses_its_id(vault, capsys):
+    """Regression (README demo step 4): the next seal took id 2 again from
+    hash_chain.json, sealed window 2's lines a second time, showed it TAMPERED
+    and blocked anchoring forever."""
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w} a", f"w{w} b")
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [0, 1, 2] in batch 0"
+    vault.live_demo.attack_delete_window(2)
+    assert vault.statuses() == [(0, "INTACT"), (1, "INTACT"), (2, "MISSING")]
+
+    entry = seal(vault, "w3 a")
+    assert entry["window_id"] == 3 and entry["lines"] == ["w3 a"]
+    assert entry["previous_hash"] == fake.anchors[2][0]          # links to the deleted window
+    assert "window records were deleted" in capsys.readouterr().out
+    assert vault.hash_windows.anchor_new_windows() == "anchored windows [3] in batch 1"
+    assert vault.statuses() == [(0, "INTACT"), (1, "INTACT"), (2, "MISSING"), (3, "INTACT")]
+
+
+def rewrite_logs(vault, change):
+    with open(vault.config.LOG_FILE, "rb") as f:
+        lines = f.read().split(b"\n")[:-1]
+    change(lines)
+    with open(vault.config.LOG_FILE, "wb") as f:
+        f.write(b"".join(line + b"\n" for line in lines))
+
+
+def test_new_lines_after_a_deleted_sealed_line_are_all_sealed(vault, capsys):
+    """Regression: the sealer counted lines, so after a sealed line was deleted
+    the first honest new line was in no window."""
+    seal(vault, "w0 a", "w0 b", "w0 c")
+    seal(vault, "w1 a", "w1 b")
+    rewrite_logs(vault, lambda lines: lines.pop(1))
+    entry = seal(vault, "u13", "u14", "u15")
+    assert entry["lines"] == ["u13", "u14", "u15"]
+    assert "lines were deleted or inserted before window 1" in capsys.readouterr().out
+
+
+def test_an_inserted_line_is_not_sealed_twice(vault):
+    seal(vault, "w0 a", "w0 b")
+    seal(vault, "w1 a", "w1 b")
+    rewrite_logs(vault, lambda lines: lines.insert(1, b"injected"))
+    assert seal(vault, "new")["lines"] == ["new"]
+
+
+def test_truncated_logs_are_announced(vault, capsys):
+    """Nobody can tell which lines are new once the newest window's lines are
+    gone; the sealer says so instead of staying silent."""
+    seal(vault, "w0 a", "w0 b")
+    seal(vault, "w1 a", "w1 b")
+    rewrite_logs(vault, lambda lines: lines.pop())
+    vault.hash_windows.seal_once()
+    assert "the log lines of window 1 were changed or deleted" in capsys.readouterr().out
 
 
 def test_edited_line_length_does_not_confuse_the_sealer(vault):
