@@ -48,12 +48,6 @@ def _utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def recompute_hash(lines, previous_hash_hex, version=1):
-    """LEGACY helper kept for old callers and tests; delegates to the shared
-    vault_hash.window_hash. Version 1 is what this name always meant."""
-    return vault_hash.window_hash(previous_hash_hex, lines, version=version)
-
-
 def _read_log_lines(path=None):
     """All lines currently in logs.txt ([] if the file does not exist)."""
     try:
@@ -395,9 +389,3 @@ def get_report():
         "summary": _summary(windows),
         "windows": windows,
     }
-
-
-def get_all_window_statuses():
-    """Compatibility wrapper for old callers: (windows, chain reason or None)."""
-    report = get_report()
-    return report["windows"], report["chain"]["reason"]

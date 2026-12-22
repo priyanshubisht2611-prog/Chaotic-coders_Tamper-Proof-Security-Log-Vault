@@ -29,7 +29,6 @@ import random
 import shutil
 import sys
 import time
-import warnings
 from datetime import datetime, timezone
 
 import chain_client
@@ -266,24 +265,6 @@ def archive_and_reset():
         state_io.write_json(CHAIN_FILE, [])
         state_io.write_json(STATE_FILE, {"last_position": 0, "next_window_id": next_id})
     return {"archived_to": target}
-
-
-def reset_state():
-    """DEPRECATED, does nothing. It used to wipe (later: archive) the live vault
-    and was called by the old /api/simulate-attack whenever no window was
-    INTACT, which offline is every time. A reset now happens only through the
-    dual-custody "reset_demo" action (archive_and_reset)."""
-    warnings.warn("live_demo.reset_state() no longer changes the vault; "
-                  "use archive_and_reset() via the reset_demo approval", DeprecationWarning, stacklevel=2)
-
-
-def seal_window(window_id=None, previous_hash=None, num_lines=5):
-    """DEPRECATED, does nothing: an API must never add fabricated demo lines to
-    the live vault. Returns the current last window hash (what the old callers
-    passed on as previous_hash)."""
-    warnings.warn("live_demo.seal_window() no longer writes demo lines; "
-                  "use seal_demo_window() in the demo script only", DeprecationWarning, stacklevel=2)
-    return hash_windows.get_last_hash(state_io.read_json(CHAIN_FILE, default=[]))
 
 
 # ---- the scripted demo -----------------------------------------------------------

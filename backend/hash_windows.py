@@ -180,13 +180,6 @@ def get_last_hash(chain, runs=None):
     return chain[-1]["window_hash"]
 
 
-def hash_window(lines, previous_hash, version=1):
-    """LEGACY helper kept for old callers and tests: delegates to the one shared
-    vault_hash.window_hash. Defaults to version 1 because that is what this name
-    always meant; new seals call vault_hash.window_hash (version 2) directly."""
-    return vault_hash.window_hash(previous_hash, lines, version=version)
-
-
 def _complete_part(data):
     """The bytes of `data` up to and including its last newline. Anything after
     that is a line still being written and must not be sealed yet."""

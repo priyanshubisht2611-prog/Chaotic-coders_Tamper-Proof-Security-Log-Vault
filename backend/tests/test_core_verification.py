@@ -302,13 +302,6 @@ def test_legacy_v1_entries_still_verify(vault):
     assert window["hash_version"] == 1
 
 
-def test_get_all_window_statuses_wrapper(vault):
-    three_windows(vault)
-    windows, reason = vault.verification_core.get_all_window_statuses()
-    assert [w["status"] for w in windows] == ["PENDING_ANCHOR"] * 3
-    assert reason == "chain offline in this test"
-
-
 def test_get_report_does_not_import_ollama(vault):
     sys.modules.pop("ollama_explainer", None)
     vault.verification_core.get_report()
