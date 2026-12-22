@@ -161,17 +161,54 @@ export interface FcmResponse {
   registered_count?: number;
 }
 
+/** GET /api/fcm-status (route in docs/API.md; body shape taken from backend/dashboard_app.py). */
+export interface ApiFcmStatusResponse {
+  success: boolean;
+  fcm_available: boolean;
+  registered_devices: number;
+}
+
+/**
+ * POST /api/risk-alerts (body shape taken from backend/dashboard_app.py). The
+ * backend batches all NEW high-risk users and attack detections into ONE push;
+ * `sent` is how many devices actually received it (0 is a normal answer).
+ */
+export interface ApiRiskAlertsResponse {
+  success: boolean;
+  high_risk_users: number;
+  detections: number;
+  alerted: { key: string; summary: string }[];
+  sent: number;
+  duplicates: number;
+  rate_limited: number;
+  fcm_available: boolean;
+}
+
 // ─── Errors ────────────────────────────────────────────────────────────────────
 
-/** A failed call. `status` is the HTTP status (0 when the server was unreachable). */
+/**
+ * A failed call. `status` is the HTTP status (0 when the server was unreachable).
+ *
+ * `fromBackend` is true when the Sentinel API itself answered (it always replies
+ * with JSON). It is false for a network failure and for non-JSON replies, such as
+ * the empty 500 the Vite dev proxy sends when Flask is not running, or an HTML
+ * page from a static host. Only then may the dashboard fall back to demo data:
+ * a backend that answers with an error must be shown as an error.
+ */
 export class ApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
+    public readonly fromBackend: boolean = status !== 0,
   ) {
     super(message);
     this.name = 'ApiError';
   }
+}
+
+/** True when no Sentinel backend answered at all (see ApiError.fromBackend). */
+export function isBackendUnreachable(err: unknown): boolean {
+  return err instanceof ApiError && !err.fromBackend;
 }
 
 // ─── Core request helper ───────────────────────────────────────────────────────
@@ -217,14 +254,14 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   const data = await readJson(res);
   if (!res.ok) {
-    throw new ApiError(errorMessage(data, `${method} ${path} failed (${res.status})`), res.status);
+    throw new ApiError(errorMessage(data, `${method} ${path} failed (${res.status})`), res.status, data !== null);
   }
   // A 200 with success:false is still a failure (e.g. a push that was not sent).
   if (data && data.success === false) {
     throw new ApiError(errorMessage(data, `${method} ${path} reported failure`), res.status);
   }
   if (data === null) {
-    throw new ApiError(`${method} ${path} returned no JSON`, res.status);
+    throw new ApiError(`${method} ${path} returned no JSON`, res.status, false);
   }
   return data as T;
 }
@@ -283,6 +320,13 @@ export const fetchAiInvestigation = (windowId: number) =>
 
 export const triggerCloudSync = () =>
   request<ApiCloudSyncResponse>('/api/cloud-sync', { method: 'POST', body: {} });
+
+/** Is push configured on the server, and how many devices are registered? (viewer) */
+export const fetchFcmStatus = () => request<ApiFcmStatusResponse>('/api/fcm-status');
+
+/** Push one summary of new high-risk users / attack detections (operator). */
+export const sendRiskAlerts = () =>
+  request<ApiRiskAlertsResponse>('/api/risk-alerts', { method: 'POST', body: {} });
 
 export const registerFcmToken = (token: string) =>
   request<FcmResponse>('/api/register-fcm-token', { method: 'POST', body: { token } });

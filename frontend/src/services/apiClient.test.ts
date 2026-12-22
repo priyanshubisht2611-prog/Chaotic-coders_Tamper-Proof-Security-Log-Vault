@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   fetchAuditTrail,
+  fetchFcmStatus,
+  isBackendUnreachable,
+  sendRiskAlerts,
   fetchSession,
   fetchStatus,
   sendPushAlert,
@@ -63,6 +66,46 @@ describe('apiClient', () => {
     const err = (await fetchStatus().catch((e: unknown) => e)) as ApiError;
     expect(err.status).toBe(0);
     expect(err.message).toBe('Backend unreachable');
+  });
+
+  it('marks JSON errors as coming from the backend, but not empty or HTML replies', async () => {
+    installFakeBackend({ 'GET /api/status': () => [500, { success: false, error: 'Internal server error' }] });
+    const fromApi = await fetchStatus().catch((e: unknown) => e);
+    expect(isBackendUnreachable(fromApi)).toBe(false);
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 500 })));
+    const fromProxy = (await fetchStatus().catch((e: unknown) => e)) as ApiError;
+    expect(fromProxy.status).toBe(500);
+    expect(isBackendUnreachable(fromProxy)).toBe(true);
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<!doctype html>', { status: 200 })));
+    expect(isBackendUnreachable(await fetchStatus().catch((e: unknown) => e))).toBe(true);
+
+    expect(isBackendUnreachable(new Error('not an ApiError'))).toBe(false);
+  });
+
+  it('fetchFcmStatus and sendRiskAlerts use the documented routes with the key', async () => {
+    storeApiKey(TEST_KEYS.operator);
+    const backend = installFakeBackend({
+      'GET /api/fcm-status': () => [200, { success: true, fcm_available: false, registered_devices: 2 }],
+      'POST /api/risk-alerts': () => [
+        200,
+        {
+          success: true,
+          high_risk_users: 1,
+          detections: 0,
+          alerted: [{ key: 'risk:bob', summary: 'High-risk user bob (score 80)' }],
+          sent: 0,
+          duplicates: 0,
+          rate_limited: 0,
+          fcm_available: false,
+        },
+      ],
+    });
+    await expect(fetchFcmStatus()).resolves.toMatchObject({ registered_devices: 2 });
+    await expect(sendRiskAlerts()).resolves.toMatchObject({ high_risk_users: 1 });
+    expect(backend.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /api/fcm-status', 'POST /api/risk-alerts']);
+    expect(backend.calls.every((c) => c.headers['X-API-Key'] === TEST_KEYS.operator)).toBe(true);
   });
 
   it('simulateAttack sends the chosen window id, or an empty body for the server default', async () => {

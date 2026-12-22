@@ -5,6 +5,7 @@ import { Hero } from '@/features/hero/Hero';
 import { Timeline } from '@/features/timeline/Timeline';
 import { AttackOverlay } from '@/features/attack/AttackOverlay';
 import { SimulationConfirmModal } from '@/features/verification/SimulationConfirmModal';
+import { ResetRequestConfirmModal } from '@/features/verification/ResetRequestConfirmModal';
 import { SignInDialog } from '@/features/auth/SignInDialog';
 import { Toast } from '@/shared/ui/Toast';
 import { CursorFollower } from '@/shared/ui/CursorFollower';
@@ -52,6 +53,7 @@ export const App: React.FC = () => {
 
       {/* Operational Safeguard Confirmation Modal for Destructive Testing */}
       <SimulationConfirmModal />
+      <ResetRequestConfirmModal />
       <SignInDialog />
 
       {/* 0.4s Red Glitch overlay on non-cinematic modifications */}

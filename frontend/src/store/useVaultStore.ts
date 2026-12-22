@@ -6,7 +6,9 @@
  *    /api/status in live mode); actions re-read it instead of patching windows;
  *  - in live mode nothing is deleted or reset from the browser: a reset is a
  *    dual-custody request a second admin approves (docs/API.md);
- *  - demo data is used only when the backend is unreachable, and the UI says so.
+ *  - demo data is used only when no backend answers at all, and the UI says so;
+ *    a backend that answers with an error is shown as an error (fail closed),
+ *    never replaced by healthy-looking demo windows.
  */
 import { create } from 'zustand';
 import { ChainState, LogWindow, VaultSnapshot, WindowStatus, currentHash, STATUS_LABEL } from '@/types/log';
@@ -16,6 +18,7 @@ import { apiLogRepository } from '@/services/apiLogRepository';
 import {
   ApiError,
   Approval,
+  isBackendUnreachable,
   approveAction,
   fetchLlmStatus,
   fetchPendingApprovals,
@@ -116,6 +119,8 @@ export interface VaultState {
   toastMessage: string | null;
   pendingSimulationAction: SimulationKind | null;
   skipSimulationConfirm: boolean;
+  /** Live mode: the "request reset_demo" confirmation dialog is open. */
+  isResetConfirmOpen: boolean;
 
   // ── Backend ──
   isBackendConnected: boolean;
@@ -168,6 +173,7 @@ export interface VaultState {
   setShortcutsEnabled: (enabled: boolean) => void;
   setSoundEnabled: (enabled: boolean) => void;
   setSignInOpen: (open: boolean) => void;
+  setResetConfirmOpen: (open: boolean) => void;
 
   applySnapshot: (snapshot: VaultSnapshot) => void;
   fetchWindows: () => Promise<void>;
@@ -176,7 +182,13 @@ export interface VaultState {
   /** Does the actual simulation and refreshes from the repository. */
   runSimulation: (kind: SimulationKind) => Promise<void>;
   startVerification: () => Promise<void>;
-  /** Demo: resets at once. Live: files a reset_demo dual-custody request. */
+  /**
+   * Entry point for the Reset button and the R shortcut. Demo data resets at
+   * once; live mode first asks for confirmation, because the request is
+   * recorded on the server and, once approved, archives the data folder.
+   */
+  askResetDemo: () => Promise<void>;
+  /** Demo: resets at once. Live: files a reset_demo dual-custody request (no confirmation here). */
   resetDemo: () => Promise<void>;
   /** Shift+R: re-enable the cinematic and clear UI state (demo data is reset too). */
   fullReset: () => Promise<void>;
@@ -244,6 +256,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     toastMessage: null,
     pendingSimulationAction: null,
     skipSimulationConfirm: false,
+    isResetConfirmOpen: false,
 
     isBackendConnected: false,
     llmAvailable: false,
@@ -296,6 +309,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       set({ soundEnabled: enabled });
     },
     setSignInOpen: (open) => set({ isSignInOpen: open }),
+    setResetConfirmOpen: (open) => set({ isResetConfirmOpen: open }),
 
     clearEvents: () => set({ events: [] }),
 
@@ -392,8 +406,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
 
         await get().fetchWindows();
+        // fetchWindows never throws; a failed re-read only shows up in `error`.
+        const rereadError = get().error;
+        if (rereadError) {
+          message =
+            `Attack sent: window ${affectedId} was changed on the server, but its status could ` +
+            `not be re-read (${rereadError}). The grid may be out of date: press Retry.`;
+        }
         set({ selectedId: affectedId, cardGlitchId: affectedId, toastMessage: message });
-        addEvent(message, kind === 'tamper' ? 'error' : 'warning');
+        addEvent(message, rereadError ? 'warning' : kind === 'tamper' ? 'error' : 'warning');
         scrollToWindow(affectedId);
         void get().fetchThreats();
       } catch (err) {
@@ -444,6 +465,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } finally {
         set({ isScanning: false, scanningIndex: null });
       }
+    },
+
+    askResetDemo: async () => {
+      const { repository, isModifying, isScanning } = get();
+      if (isModifying || isScanning) return;
+      if (repository.mode === 'demo') {
+        await get().resetDemo();
+        return;
+      }
+      // Check the role first so nobody confirms a request the backend will refuse.
+      if (!requireRole('operator', 'request a reset')) return;
+      set({ isResetConfirmOpen: true });
     },
 
     resetDemo: async () => {
@@ -620,15 +653,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     initBackendConnection: async () => {
       const { addEvent } = get();
-      let snapshot: VaultSnapshot;
+      let snapshot: VaultSnapshot | null = null;
+      let statusError: string | null = null;
       try {
         snapshot = await apiLogRepository.getSnapshot();
       } catch (err) {
-        set({ repository: defaultLogRepository, dataMode: 'demo', isBackendConnected: false });
-        addEvent(`Backend unreachable (${describeError(err)}): showing DEMO data`, 'warning');
-        await get().fetchWindows();
-        await get().fetchThreats();
-        return;
+        if (isBackendUnreachable(err)) {
+          set({ repository: defaultLogRepository, dataMode: 'demo', isBackendConnected: false });
+          addEvent(`Backend unreachable (${describeError(err)}): showing DEMO data`, 'warning');
+          await get().fetchWindows();
+          await get().fetchThreats();
+          return;
+        }
+        // The backend answered, but with an error (500, 401, unknown status...).
+        // Fail closed: stay live and show the error, never swap in demo windows.
+        statusError = describeError(err, 'Failed to load windows');
       }
 
       set({
@@ -636,17 +675,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
         dataMode: 'live',
         isBackendConnected: true,
         windows: [],
+        chain: OFFLINE_CHAIN,
+        generatedAt: null,
+        emptyReason: null,
         loading: false,
         hasLoaded: true,
-        error: null,
+        error: statusError,
       });
-      get().applySnapshot(snapshot);
-      addEvent(
-        `Live backend connected: ${snapshot.windows.length} window(s), chain ${
-          snapshot.chain.connected ? `connected (id ${snapshot.chain.chainId ?? '?'})` : 'offline'
-        }`,
-        'success',
-      );
+      if (snapshot) {
+        get().applySnapshot(snapshot);
+        addEvent(
+          `Live backend connected: ${snapshot.windows.length} window(s), chain ${
+            snapshot.chain.connected ? `connected (id ${snapshot.chain.chainId ?? '?'})` : 'offline'
+          }`,
+          'success',
+        );
+      } else {
+        addEvent(`Backend answered but window status failed: ${statusError}`, 'error');
+      }
 
       try {
         const llm = await fetchLlmStatus();

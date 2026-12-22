@@ -46,7 +46,8 @@ export const ControlBar: React.FC = () => {
   const setPendingSimulationAction = useVaultStore((s) => s.setPendingSimulationAction);
   const startVerification = useVaultStore((s) => s.startVerification);
   const triggerModification = useVaultStore((s) => s.triggerModification);
-  const resetDemo = useVaultStore((s) => s.resetDemo);
+  const askResetDemo = useVaultStore((s) => s.askResetDemo);
+  const statusError = useVaultStore((s) => s.error);
   const cloudSync = useVaultStore((s) => s.cloudSync);
   const isSyncing = useVaultStore((s) => s.isSyncing);
   const dataMode = useVaultStore((s) => s.dataMode);
@@ -81,9 +82,11 @@ export const ControlBar: React.FC = () => {
     if (!busy) void startVerification();
   }, [busy, startVerification]);
 
+  // Live mode opens a confirmation first (ResetRequestConfirmModal): one stray
+  // keypress must never file a server-side request.
   const handleReset = useCallback(() => {
-    if (!busy) void resetDemo();
-  }, [busy, resetDemo]);
+    if (!busy) void askResetDemo();
+  }, [busy, askResetDemo]);
 
   const handleExport = useCallback(() => {
     try {
@@ -206,7 +209,7 @@ export const ControlBar: React.FC = () => {
           disabled={busy}
           title={
             isLive
-              ? 'Files a reset_demo request; a different admin must approve it'
+              ? 'Asks for confirmation, then files a reset_demo request; a different admin must approve it'
               : 'Restore the demo data'
           }
           className={`${BUTTON_BASE} focus-visible:ring-[#2f6bff] ${
@@ -351,6 +354,10 @@ export const ControlBar: React.FC = () => {
         {isScanning ? (
           <span className={`${CHIP} bg-emerald-500/10 border-emerald-500/30 text-emerald-400`} role="status">
             Scanning window {scanningIndex ?? '-'} ({windowCount} total)
+          </span>
+        ) : statusError ? (
+          <span className={`${CHIP} bg-[#e11d2e]/10 border-[#e11d2e]/40 text-[#ff4d5a] font-bold`} role="status">
+            Window status unavailable
           </span>
         ) : tamperedCount > 0 || missingCount > 0 ? (
           <span className={`${CHIP} bg-[#e11d2e]/10 border-[#e11d2e]/40 text-[#ff4d5a] font-bold`} role="status">

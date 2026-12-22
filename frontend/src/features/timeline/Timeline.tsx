@@ -120,8 +120,9 @@ export const Timeline: React.FC = () => {
           ) : (
             <>
               <ThreatScoringAlert />
-              {windows.length === 0 && !error ? (
-                <EmptyWindowsState reason={emptyReason} onRetry={() => void fetchWindows()} />
+              {windows.length === 0 ? (
+                // With an error the alert above says what failed; zero counters would look healthy.
+                error ? null : <EmptyWindowsState reason={emptyReason} onRetry={() => void fetchWindows()} />
               ) : (
                 <>
                   <SummaryCounters />

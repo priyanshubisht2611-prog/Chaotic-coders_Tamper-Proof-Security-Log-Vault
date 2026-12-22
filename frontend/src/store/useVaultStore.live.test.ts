@@ -100,6 +100,30 @@ describe('store in live mode', () => {
     expect(useVaultStore.getState().windows.find((w) => w.id === 2)?.status).toBe('intact');
   });
 
+  it('does not claim the status was re-read when the re-read fails', async () => {
+    storeApiKey(TEST_KEYS.operator);
+    let statusCalls = 0;
+    installFakeBackend({
+      'GET /api/session': sessionRoute,
+      'GET /api/status': () =>
+        ++statusCalls === 1
+          ? [200, statusBody([apiWindow(0), apiWindow(1)])]
+          : [500, { success: false, error: 'boom' }],
+      'POST /api/simulate-attack': () => [200, { success: true, window_id: 1, line_index: 0 }],
+      'GET /api/user-scores': () => [200, { success: true, scores: [], alerts: [] }],
+    });
+    await useVaultStore.getState().restoreSession();
+    await useVaultStore.getState().fetchWindows();
+
+    await useVaultStore.getState().triggerModification('tamper');
+
+    const s = useVaultStore.getState();
+    expect(s.error).toBe('boom');
+    expect(s.toastMessage).toContain('could not be re-read (boom)');
+    expect(s.toastMessage).not.toContain('Status re-read from the server');
+    expect(s.events[0]).toMatchObject({ type: 'warning' });
+  });
+
   it('explains a 404 from simulate-attack (backend not in demo mode)', async () => {
     storeApiKey(TEST_KEYS.operator);
     installFakeBackend({
@@ -119,6 +143,29 @@ describe('store in live mode', () => {
     await useVaultStore.getState().triggerModification('delete');
     expect(useVaultStore.getState().windows[0].status).toBe('intact');
     expect(useVaultStore.getState().toastMessage).toMatch(/only for demo data/);
+    expect(backend.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+  });
+
+  it('asking for a reset in live mode only opens the confirmation; nothing is sent', async () => {
+    storeApiKey(TEST_KEYS.operator);
+    const backend = installFakeBackend({
+      'GET /api/status': () => [200, statusBody([apiWindow(0)])],
+      'GET /api/session': sessionRoute,
+    });
+    await useVaultStore.getState().restoreSession();
+    await useVaultStore.getState().fetchWindows();
+
+    await useVaultStore.getState().askResetDemo();
+
+    expect(useVaultStore.getState().isResetConfirmOpen).toBe(true);
+    expect(backend.callsTo('POST', '/api/actions/request')).toHaveLength(0);
+  });
+
+  it('asking for a reset without operator role opens sign-in, not the confirmation', async () => {
+    const backend = installFakeBackend({ 'GET /api/status': () => [200, statusBody([apiWindow(0)])] });
+    await useVaultStore.getState().askResetDemo();
+    expect(useVaultStore.getState().isResetConfirmOpen).toBe(false);
+    expect(useVaultStore.getState().isSignInOpen).toBe(true);
     expect(backend.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
   });
 
@@ -311,6 +358,49 @@ describe('initBackendConnection', () => {
     expect(s.dataMode).toBe('demo');
     expect(s.isBackendConnected).toBe(false);
     expect(s.events[s.events.length - 1].message).toMatch(/DEMO data/);
+  }, 10000);
+
+  it('a backend answering 500 stays live and shows the error instead of demo data', async () => {
+    resetStoreForLive();
+    useVaultStore.setState({ dataMode: 'demo', isBackendConnected: false });
+    installFakeBackend({
+      'GET /api/status': () => [500, { success: false, error: 'Internal server error' }],
+      'GET /api/llm-status': () => [200, { available: false, model: null }],
+    });
+    await useVaultStore.getState().initBackendConnection();
+    const s = useVaultStore.getState();
+    expect(s.dataMode).toBe('live');
+    expect(s.repository.mode).toBe('live');
+    expect(s.error).toBe('Internal server error');
+    expect(s.windows).toEqual([]);
+    expect(s.events.some((e) => /DEMO data/.test(e.message))).toBe(false);
+  });
+
+  it('a 401 from /api/status is shown as an error, not replaced by demo data', async () => {
+    resetStoreForLive();
+    installFakeBackend({ 'GET /api/status': () => [401, { success: false, error: 'Missing or unknown API key' }] });
+    await useVaultStore.getState().initBackendConnection();
+    expect(useVaultStore.getState().dataMode).toBe('live');
+    expect(useVaultStore.getState().error).toMatch(/Not signed in or key not accepted/);
+  });
+
+  it('an unknown window status from the backend is an error, not demo data', async () => {
+    resetStoreForLive();
+    installFakeBackend({
+      'GET /api/status': () => [200, statusBody([apiWindow(0, { status: 'WEIRD' as ApiWindow['status'] })])],
+    });
+    await useVaultStore.getState().initBackendConnection();
+    expect(useVaultStore.getState().dataMode).toBe('live');
+    expect(useVaultStore.getState().error).toMatch(/Unknown window status/);
+    expect(useVaultStore.getState().windows).toEqual([]);
+  });
+
+  it('an empty non-JSON 500 (Vite proxy with Flask down) counts as unreachable', async () => {
+    resetStoreForLive();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 500 })));
+    await useVaultStore.getState().initBackendConnection();
+    expect(useVaultStore.getState().dataMode).toBe('demo');
+    expect(useVaultStore.getState().isBackendConnected).toBe(false);
   }, 10000);
 
   it('uses the live repository and restores a stored session', async () => {

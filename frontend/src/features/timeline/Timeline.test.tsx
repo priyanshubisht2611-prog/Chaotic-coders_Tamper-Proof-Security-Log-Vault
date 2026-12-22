@@ -53,4 +53,17 @@ describe('Timeline with an empty /api/status', () => {
     expect(text).not.toMatch(/independent/i);
     expect(text).not.toMatch(/5-minute/i);
   });
+
+  it('a failing /api/status shows the error and Retry, with no healthy-looking counters', async () => {
+    installFakeBackend({ 'GET /api/status': () => [500, { success: false, error: 'Internal server error' }] });
+    await act(() => useVaultStore.getState().initBackendConnection());
+    render(<Timeline />);
+
+    expect(screen.getByRole('alert').textContent).toContain('Internal server error');
+    expect(screen.getByRole('button', { name: /Retry/ })).toBeTruthy();
+    expect(screen.queryByText('No sealed windows yet')).toBeNull();
+    expect(screen.queryByText(/No integrity problems/)).toBeNull();
+    expect(screen.getByText('Window status unavailable')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Demo data/i);
+  });
 });
