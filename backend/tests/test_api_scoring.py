@@ -135,3 +135,23 @@ def test_api_user_scores_reads_config_log_file(client, keys):
     assert body["success"] is True
     assert body["scores"][0]["user"] == "admin"
     assert [a["type"] for a in body["alerts"]] == ["BRUTE_FORCE"]
+
+
+def test_impossible_date_is_skipped_not_a_crash():
+    """An injected line with month 13 must not disable detection for the rest."""
+    bad = "[2026-13-45 10:00:00] AUTH_FAILURE user=admin ip=203.0.113.7"
+    assert bs.parse_line(bad) is None
+    lines = [bad] + [line(i * 10, "AUTH_FAILURE", "admin", "203.0.113.7") for i in range(6)]
+    assert types(bs.analyze_lines(lines)) == ["BRUTE_FORCE"]
+
+
+def test_api_survives_a_malformed_date_in_the_log(client, keys):
+    lines = ["[2026-13-45 10:00:00] AUTH_FAILURE user=a ip=1.1.1.1",
+             line(0, "AUTH_FAILURE", "bob", "1.1.1.1")]
+    with open(config.LOG_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    resp = client.get("/api/user-scores", headers=auth(keys["viewer"]))
+    assert resp.status_code == 200
+    assert [s["user"] for s in resp.get_json()["scores"]] == ["bob"]
+    resp = client.post("/api/risk-alerts", headers=auth(keys["operator"]))
+    assert resp.status_code == 200

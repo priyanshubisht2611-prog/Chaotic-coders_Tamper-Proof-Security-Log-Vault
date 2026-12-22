@@ -20,7 +20,7 @@ Log lines understood (written by log_generator.py and live_demo.py):
     [2026-12-22 10:00:00] [WARN] AUTH_FAILURE user=alice ip=203.0.113.7
     [2026-12-22 10:00:00] AUTH_FAILURE user=alice ip=203.0.113.7
 ISO timestamps ("2026-12-22T10:00:00Z") and extra trailing text are accepted.
-Lines that do not match are ignored.
+Lines that do not match, or carry an impossible date, are ignored.
 """
 import re
 from collections import Counter, defaultdict, namedtuple
@@ -77,7 +77,12 @@ def parse_line(line):
     fields = dict(FIELD_RE.findall(m.group("rest")))
     if "user" not in fields:
         return None
-    ts = datetime.strptime(m.group("ts").replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    try:
+        ts = datetime.strptime(m.group("ts").replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        # Shaped like a timestamp but impossible (e.g. month 13). The log is
+        # untrusted input: one bad line must not stop detection, so skip it.
+        return None
     return Event(ts, m.group("event"), fields["user"], fields.get("ip"))
 
 
