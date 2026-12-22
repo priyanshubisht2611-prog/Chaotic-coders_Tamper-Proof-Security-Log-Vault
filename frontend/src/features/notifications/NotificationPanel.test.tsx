@@ -106,4 +106,72 @@ describe('NotificationPanel', () => {
     render(<NotificationPanel />);
     expect(alarm.active).toBe(false);
   });
+
+  const riskBody = (overrides: Record<string, unknown>) => ({
+    success: true,
+    high_risk_users: 1,
+    detections: 1,
+    alerted: [
+      { key: 'risk:bob', summary: 'High-risk user bob (score 80)' },
+      { key: 'attack:BRUTE_FORCE', summary: 'Brute Force: 12 failures' },
+    ],
+    sent: 0,
+    duplicates: 0,
+    rate_limited: 0,
+    fcm_available: true,
+    ...overrides,
+  });
+
+  const openPanel = async () => {
+    await useVaultStore.getState().restoreSession();
+    render(<NotificationPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /Alert & Siren Control/ }));
+  };
+
+  it('shows whether the server can push, from /api/fcm-status', async () => {
+    const backend = installFakeBackend({
+      'GET /api/session': sessionRoute,
+      'GET /api/fcm-status': () => [200, { success: true, fcm_available: false, registered_devices: 3 }],
+    });
+    await openPanel();
+    expect(await screen.findByText(/Not configured on the server .* 3 registered devices/)).toBeTruthy();
+    expect(backend.callsTo('GET', '/api/fcm-status')[0].headers['X-API-Key']).toBe(TEST_KEYS.operator);
+  });
+
+  it('asks for sign-in instead of calling /api/fcm-status when signed out', async () => {
+    sessionStorage.clear();
+    const backend = installFakeBackend({ 'GET /api/session': sessionRoute });
+    await openPanel();
+    expect(screen.getByTestId('fcm-status').textContent).toMatch(/Sign in/);
+    expect(backend.callsTo('GET', '/api/fcm-status')).toHaveLength(0);
+  });
+
+  it('a risk summary is reported as pushed only when a device received it', async () => {
+    let sent = 0;
+    installFakeBackend({
+      'GET /api/session': sessionRoute,
+      'GET /api/fcm-status': () => [200, { success: true, fcm_available: false, registered_devices: 0 }],
+      'POST /api/risk-alerts': () => [200, riskBody({ sent, fcm_available: sent > 0 })],
+    });
+    await openPanel();
+    fireEvent.click(screen.getByRole('button', { name: /Push Risks/ }));
+    expect(await screen.findByText(/push is not configured on the server: nothing was sent/)).toBeTruthy();
+
+    sent = 2;
+    fireEvent.click(screen.getByRole('button', { name: /Push Risks/ }));
+    expect(await screen.findByText('Risk summary (2 risks) pushed to 2 device(s).')).toBeTruthy();
+  });
+
+  it('viewers cannot push risk alerts', async () => {
+    storeApiKey(TEST_KEYS.viewer);
+    const backend = installFakeBackend({
+      'GET /api/session': sessionRoute,
+      'GET /api/fcm-status': () => [200, { success: true, fcm_available: true, registered_devices: 1 }],
+    });
+    await openPanel();
+    const button = screen.getByRole('button', { name: /Push Risks/ }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(backend.callsTo('POST', '/api/risk-alerts')).toHaveLength(0);
+  });
 });

@@ -4,7 +4,9 @@
  *  1. Enable push (only when Firebase is configured in .env.local)
  *  2. Register this device with the backend (operator role)
  *  3. Send a test push: reported as sent ONLY when the backend says it was
- *  4. Siren: plays automatically on an integrity problem only if the user
+ *  4. Server push status (GET /api/fcm-status) and an operator "push risk
+ *     summary" action (POST /api/risk-alerts), reported the same honest way
+ *  5. Siren: plays automatically on an integrity problem only if the user
  *     turned sound on (ControlBar), and can always be silenced here.
  */
 
@@ -24,6 +26,8 @@ import {
   ChevronUp,
   Smartphone,
   Shield,
+  Server,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   requestNotificationPermission,
@@ -32,7 +36,14 @@ import {
   isFirebaseConfigured,
 } from '@/services/firebase';
 import { startAlarm, stopAlarm, playAlertBeep, isAlarmActive } from '@/services/alarm';
-import { registerFcmToken, sendPushAlert } from '@/services/apiClient';
+import {
+  ApiFcmStatusResponse,
+  fetchFcmStatus,
+  registerFcmToken,
+  sendPushAlert,
+  sendRiskAlerts,
+} from '@/services/apiClient';
+import { describeFcmStatus, describeRiskAlerts } from './pushStatusText';
 import { hasRole } from '@/services/session';
 import { useVaultStore, describeError } from '@/store/useVaultStore';
 
@@ -53,6 +64,9 @@ export const NotificationPanel: React.FC = () => {
   const [alarmOn, setAlarmOn] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [isSendingTest, setIsSendingTest] = useState(false);
+  const [fcmStatus, setFcmStatus] = useState<ApiFcmStatusResponse | null>(null);
+  const [fcmStatusError, setFcmStatusError] = useState<string | null>(null);
+  const [isSendingRisk, setIsSendingRisk] = useState(false);
 
   const windows = useVaultStore((s) => s.windows);
   const addEvent = useVaultStore((s) => s.addEvent);
@@ -61,6 +75,7 @@ export const NotificationPanel: React.FC = () => {
   const soundEnabled = useVaultStore((s) => s.soundEnabled);
   const firebaseReady = isFirebaseConfigured();
   const canRegister = isBackendConnected && hasRole(session, 'operator');
+  const canViewServerPush = isBackendConnected && hasRole(session, 'viewer');
 
   const isAnomalous = windows.some(
     (w) => w.status === 'tampered' || w.status === 'missing',
@@ -108,6 +123,27 @@ export const NotificationPanel: React.FC = () => {
       setAlarmOn(false);
     }
   }, [soundEnabled]);
+
+  // ── Server push status (only read while the panel is open) ─────────────────────
+
+  const loadFcmStatus = useCallback(async () => {
+    if (!canViewServerPush) {
+      setFcmStatus(null);
+      setFcmStatusError(null);
+      return;
+    }
+    try {
+      setFcmStatus(await fetchFcmStatus());
+      setFcmStatusError(null);
+    } catch (err) {
+      setFcmStatus(null);
+      setFcmStatusError(describeError(err));
+    }
+  }, [canViewServerPush]);
+
+  useEffect(() => {
+    if (isExpanded) void loadFcmStatus();
+  }, [isExpanded, loadFcmStatus]);
 
   // ── Foreground FCM message handler ───────────────────────────────────────────
 
@@ -161,11 +197,12 @@ export const NotificationPanel: React.FC = () => {
       setRegisterState('success');
       addEvent('Push notifications enabled: device registered', 'success');
       setStatusMsg(res.message ?? 'Device registered for breach alerts.');
+      void loadFcmStatus(); // the device count changed
     } catch (err) {
       setRegisterState('error');
       setStatusMsg(`Registration failed: ${describeError(err)}`);
     }
-  }, [addEvent, isBackendConnected, canRegister, firebaseReady]);
+  }, [addEvent, isBackendConnected, canRegister, firebaseReady, loadFcmStatus]);
 
   const handleTestAlert = useCallback(async () => {
     if (!fcmToken) return;
@@ -187,6 +224,20 @@ export const NotificationPanel: React.FC = () => {
       setIsSendingTest(false);
     }
   }, [fcmToken, addEvent]);
+
+  const handleRiskAlerts = useCallback(async () => {
+    setIsSendingRisk(true);
+    setStatusMsg('Asking the backend to push a risk summary…');
+    try {
+      const { text, delivered } = describeRiskAlerts(await sendRiskAlerts());
+      addEvent(`Risk alerts: ${text}`, delivered ? 'success' : 'info');
+      setStatusMsg(text);
+    } catch (err) {
+      setStatusMsg(`Risk alerts not sent: ${describeError(err)}`);
+    } finally {
+      setIsSendingRisk(false);
+    }
+  }, [addEvent]);
 
   const handleToggleAlarm = useCallback(() => {
     if (alarmOn) {
@@ -381,6 +432,50 @@ export const NotificationPanel: React.FC = () => {
                   </span>
                 </button>
               </div>
+
+              {/* ── Server push status (GET /api/fcm-status) ── */}
+              <div className="flex items-center space-x-3 p-3.5 rounded-xl bg-black/30 border border-white/5">
+                <Server className="w-4 h-4 text-sky-400" />
+                <div>
+                  <p className="text-xs font-heading font-bold text-white uppercase">Server Push (FCM)</p>
+                  <p className="text-[10px] text-white/50" data-testid="fcm-status">
+                    {!isBackendConnected
+                      ? 'Needs the live backend'
+                      : !session
+                        ? 'Sign in to check whether the server can send push'
+                        : fcmStatusError
+                          ? `Could not check: ${fcmStatusError}`
+                          : fcmStatus
+                            ? describeFcmStatus(fcmStatus)
+                            : 'Checking…'}
+                  </p>
+                </div>
+              </div>
+
+              {/* ── Risk summary push (POST /api/risk-alerts, operator) ── */}
+              {isBackendConnected && (
+                <div className="flex items-center justify-between p-3.5 rounded-xl bg-black/30 border border-white/5">
+                  <div className="flex items-center space-x-3">
+                    <ShieldAlert className="w-4 h-4 text-[#ff4d5a]" />
+                    <div>
+                      <p className="text-xs font-heading font-bold text-white uppercase">Push Risk Summary</p>
+                      <p className="text-[10px] text-white/50">
+                        One push for new high-risk users and login-attack detections
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRiskAlerts}
+                    disabled={isSendingRisk || !canRegister}
+                    title={!canRegister ? 'Needs operator sign-in' : 'Push a summary of new risks'}
+                    className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-heading font-bold uppercase tracking-wider border transition-all bg-[#e11d2e]/10 border-[#e11d2e]/30 text-[#ff4d5a] hover:bg-[#e11d2e]/20 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {isSendingRisk ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+                    <span>Push Risks</span>
+                  </button>
+                </div>
+              )}
 
               {/* ── Test Alert ── */}
               {fcmToken && (
