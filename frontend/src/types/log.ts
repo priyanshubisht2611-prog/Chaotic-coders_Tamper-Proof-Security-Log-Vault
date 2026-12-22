@@ -2,8 +2,8 @@
  * Front-end view of one sealed log window.
  *
  * The statuses mirror GET /api/status in docs/API.md (lower-cased):
- *  - intact          recomputed hash equals the reference (on-chain anchor, else local seal)
- *  - tampered        recomputed hash differs from the reference (or seal differs from anchor)
+ *  - intact          recomputed hash equals the on-chain anchor (never without an anchor)
+ *  - tampered        recomputed hash differs from the anchor or local seal (or seal differs from anchor)
  *  - missing         anchored on-chain, but the local record or its log lines are gone
  *  - pending_anchor  matches its local seal but is not anchored on-chain yet
  */
@@ -26,9 +26,10 @@ export const STATUS_LABEL: Record<WindowStatus, string> = {
 
 export interface LogWindow {
   id: number;
-  /** ISO time the window starts (backend `timestamp`). Null if the backend has no record. */
+  /** ISO time the window starts: backend `window_start` (the previous seal), else
+   * end - window_seconds. Null if the backend has no record. */
   start: string | null;
-  /** ISO time the window ends: start + window_seconds. Null when unknown. */
+  /** ISO time the window ends: when it was sealed (backend `window_end` / `timestamp`). */
   end: string | null;
   status: WindowStatus;
   /** Backend explanation of the status, e.g. "Matches the on-chain anchor". */

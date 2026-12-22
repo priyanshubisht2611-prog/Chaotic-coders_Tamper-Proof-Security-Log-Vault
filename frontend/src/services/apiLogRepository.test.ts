@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiLogRepository, mapStatus, snapshotFromApi, windowEnd, windowFromApi } from './apiLogRepository';
+import { ApiLogRepository, mapStatus, snapshotFromApi, windowFromApi, windowStartBefore } from './apiLogRepository';
 import { ApiWindowStatus } from './apiClient';
 import { LogRepository } from './logRepository';
 import { apiWindow, installFakeBackend, statusBody } from '@/test/fakeBackend';
@@ -17,12 +17,14 @@ describe('ApiLogRepository mapping (docs/API.md /api/status)', () => {
     expect(() => mapStatus('NOT_ON_CHAIN' as ApiWindowStatus)).toThrow(/Unknown window status/);
   });
 
-  it('keeps the real timestamp, all three hashes, reason and batch', () => {
+  it('keeps the real times, all three hashes, reason and batch', () => {
     const w = windowFromApi(
       apiWindow(3, {
         status: 'TAMPERED',
         reason: 'Recomputed hash differs from the on-chain anchor',
-        timestamp: '2026-12-22T09:00:00Z',
+        timestamp: '2026-12-22T10:00:00Z',
+        window_start: '2026-12-22T09:00:00Z',
+        window_end: '2026-12-22T10:00:00Z',
         sealed_hash: 'aa',
         recomputed_hash: 'bb',
         anchored_hash: 'aa',
@@ -33,7 +35,7 @@ describe('ApiLogRepository mapping (docs/API.md /api/status)', () => {
     expect(w).toMatchObject({
       id: 3,
       start: '2026-12-22T09:00:00Z',
-      end: '2026-12-22T10:00:00.000Z',
+      end: '2026-12-22T10:00:00Z',
       status: 'tampered',
       reason: 'Recomputed hash differs from the on-chain anchor',
       sealedHash: 'aa',
@@ -46,7 +48,14 @@ describe('ApiLogRepository mapping (docs/API.md /api/status)', () => {
 
   it('keeps null hashes for a MISSING window', () => {
     const w = windowFromApi(
-      apiWindow(1, { status: 'MISSING', sealed_hash: null, recomputed_hash: null, timestamp: null }),
+      apiWindow(1, {
+        status: 'MISSING',
+        sealed_hash: null,
+        recomputed_hash: null,
+        timestamp: null,
+        window_start: null,
+        window_end: null,
+      }),
       3600,
     );
     expect(w.sealedHash).toBeNull();
@@ -55,10 +64,26 @@ describe('ApiLogRepository mapping (docs/API.md /api/status)', () => {
     expect(w.end).toBeNull();
   });
 
-  it('derives the window end from window_seconds (e.g. 30 s demo windows)', () => {
-    expect(windowEnd('2026-12-22T09:00:00Z', 30)).toBe('2026-12-22T09:00:30.000Z');
-    expect(windowEnd('2026-12-22T09:00:00Z', null)).toBeNull();
-    expect(windowEnd('not a date', 30)).toBeNull();
+  it('treats timestamp as the seal time, i.e. the END of the window', () => {
+    // Regression: a window sealed at 10:00 was shown as 10:00-11:00.
+    const first = windowFromApi(
+      apiWindow(0, { timestamp: '2026-12-22T10:00:00Z', window_start: null, window_end: '2026-12-22T10:00:00Z' }),
+      3600,
+    );
+    expect(first.end).toBe('2026-12-22T10:00:00Z');
+    expect(first.start).toBe('2026-12-22T09:00:00.000Z');
+    const older = windowFromApi(
+      apiWindow(0, { timestamp: '2026-12-22T10:00:30Z', window_start: undefined, window_end: undefined }),
+      30,
+    );
+    expect(older.end).toBe('2026-12-22T10:00:30Z');
+    expect(older.start).toBe('2026-12-22T10:00:00.000Z');
+  });
+
+  it('derives a missing window start from window_seconds (e.g. 30 s demo windows)', () => {
+    expect(windowStartBefore('2026-12-22T09:00:30Z', 30)).toBe('2026-12-22T09:00:00.000Z');
+    expect(windowStartBefore('2026-12-22T09:00:00Z', null)).toBeNull();
+    expect(windowStartBefore('not a date', 30)).toBeNull();
   });
 
   it('reports chain state and window length honestly', () => {

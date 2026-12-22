@@ -51,7 +51,10 @@ export function apiWindow(id: number, overrides: Partial<ApiWindow> = {}): ApiWi
     window_id: id,
     status: 'INTACT',
     reason: 'Matches the on-chain anchor',
-    timestamp: new Date(Date.UTC(2026, 11, 22, 9 + id)).toISOString().replace('.000', ''),
+    // Like the backend: timestamp = seal time = the END of the window.
+    timestamp: new Date(Date.UTC(2026, 11, 22, 10 + id)).toISOString().replace('.000', ''),
+    window_start: new Date(Date.UTC(2026, 11, 22, 9 + id)).toISOString().replace('.000', ''),
+    window_end: new Date(Date.UTC(2026, 11, 22, 10 + id)).toISOString().replace('.000', ''),
     num_lines: 16,
     hash_version: 2,
     sealed_hash: hash,

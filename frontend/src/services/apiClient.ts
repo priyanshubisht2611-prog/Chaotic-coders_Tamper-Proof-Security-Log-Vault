@@ -19,7 +19,12 @@ export interface ApiWindow {
   window_id: number;
   status: ApiWindowStatus;
   reason: string | null;
+  /** Seal time = the END of the window (not its start). */
   timestamp: string | null;
+  /** Previous seal: the lines were appended after it. Null for the first window. */
+  window_start?: string | null;
+  /** Seal time (same as timestamp). */
+  window_end?: string | null;
   num_lines: number;
   hash_version: number | null;
   sealed_hash: string | null;

@@ -32,19 +32,23 @@ export function mapStatus(status: ApiWindowStatus): WindowStatus {
   return mapped;
 }
 
-/** End of a window = its start + window_seconds; null when either is unknown. */
-export function windowEnd(start: string | null, windowSeconds: number | null): string | null {
-  if (!start || !windowSeconds) return null;
-  const ms = Date.parse(start);
+/** Start of a window = its end - window_seconds; null when either is unknown.
+ * Only used when the backend does not send window_start (the first window). */
+export function windowStartBefore(end: string | null, windowSeconds: number | null): string | null {
+  if (!end || !windowSeconds) return null;
+  const ms = Date.parse(end);
   if (Number.isNaN(ms)) return null;
-  return new Date(ms + windowSeconds * 1000).toISOString();
+  return new Date(ms - windowSeconds * 1000).toISOString();
 }
 
 export function windowFromApi(w: ApiWindow, windowSeconds: number | null): LogWindow {
+  // The backend's `timestamp` is the SEAL time, i.e. the end of the window:
+  // the lines were appended between window_start (the previous seal) and it.
+  const end = w.window_end ?? w.timestamp ?? null;
   return {
     id: w.window_id,
-    start: w.timestamp ?? null,
-    end: windowEnd(w.timestamp ?? null, windowSeconds),
+    start: w.window_start ?? windowStartBefore(end, windowSeconds),
+    end,
     status: mapStatus(w.status),
     reason: w.reason ?? null,
     numLines: w.num_lines ?? 0,

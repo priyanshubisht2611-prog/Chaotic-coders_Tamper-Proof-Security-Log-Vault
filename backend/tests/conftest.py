@@ -59,7 +59,8 @@ def fake_window(window_id, status="INTACT", anchored=True):
     """One window of the /api/status report, shaped as in docs/API.md."""
     return {
         "window_id": window_id, "status": status, "reason": f"test reason {status}",
-        "timestamp": "2026-12-22T09:00:00Z", "num_lines": 4, "hash_version": 2,
+        "timestamp": "2026-12-22T10:00:00Z", "window_start": "2026-12-22T09:00:00Z",
+        "window_end": "2026-12-22T10:00:00Z", "num_lines": 4, "hash_version": 2,
         "sealed_hash": "a" * 64, "recomputed_hash": "b" * 64 if status == "TAMPERED" else "a" * 64,
         "anchored_hash": "a" * 64 if anchored else None, "anchored": anchored,
         "batch_id": 0 if anchored else None,

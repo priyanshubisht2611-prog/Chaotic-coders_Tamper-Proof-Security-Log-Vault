@@ -47,8 +47,13 @@ def test_report_has_exact_api_shape(vault):
     assert set(report["chain"]) == {"connected", "chain_id", "address", "reason"}
     assert set(report["summary"]) == {"total", "intact", "tampered", "missing", "pending_anchor"}
     assert set(report["windows"][0]) == {
-        "window_id", "status", "reason", "timestamp", "num_lines", "hash_version",
-        "sealed_hash", "recomputed_hash", "anchored_hash", "anchored", "batch_id"}
+        "window_id", "status", "reason", "timestamp", "window_start", "window_end", "num_lines",
+        "hash_version", "sealed_hash", "recomputed_hash", "anchored_hash", "anchored", "batch_id"}
+    # timestamp is the seal time, i.e. the END of the window (review finding:
+    # the dashboard showed it as the start, one window too late).
+    first, second = report["windows"][0], report["windows"][1]
+    assert first["window_end"] == first["timestamp"] and first["window_start"] is None
+    assert second["window_start"] == first["window_end"] and second["window_end"] == second["timestamp"]
     assert report["generated_at"].endswith("Z")
     assert report["window_seconds"] == vault.config.WINDOW_SECONDS
     json.dumps(report)   # must be JSON-serialisable as-is

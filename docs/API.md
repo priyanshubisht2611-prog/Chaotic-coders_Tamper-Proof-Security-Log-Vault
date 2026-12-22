@@ -67,7 +67,9 @@ Every JSON response has `"success": true|false`; failures add `"error": "<messag
       "window_id": 0,
       "status": "INTACT",
       "reason": "Matches the on-chain anchor",
-      "timestamp": "2026-12-22T09:00:00Z",
+      "timestamp": "2026-12-22T10:00:00Z",
+      "window_start": "2026-12-22T09:00:00Z",
+      "window_end": "2026-12-22T10:00:00Z",
       "num_lines": 16,
       "hash_version": 2,
       "sealed_hash": "<hex from hash_chain.json, or null if MISSING>",
@@ -79,6 +81,12 @@ Every JSON response has `"success": true|false`; failures add `"error": "<messag
   ]
 }
 ```
+Window times: `timestamp` is when the window was **sealed**, i.e. the END of the
+window, not its start. Its log lines were appended between `window_start` (the
+previous seal; `null` for the first window of a vault and for records written before
+this field existed) and `window_end` (= `timestamp`). All three are `null` for a
+`MISSING` window whose record is gone.
+
 Window `status` values:
 
 | status | meaning |

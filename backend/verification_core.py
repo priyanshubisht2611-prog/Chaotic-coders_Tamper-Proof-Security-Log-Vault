@@ -79,7 +79,12 @@ def _row(entry, status, reason, recomputed=None, anchored_hash=None, batch_id=No
         "window_id": entry.get("window_id") if window_id is None else window_id,
         "status": status,
         "reason": reason,
+        # timestamp = seal time = END of the window. Its lines were appended
+        # between window_start (the previous seal; null for the first window)
+        # and window_end. Old records have no window_end: use the seal time.
         "timestamp": entry.get("timestamp"),
+        "window_start": entry.get("window_start"),
+        "window_end": entry.get("window_end") or entry.get("timestamp"),
         "num_lines": entry.get("num_lines"),
         "hash_version": _safe_version(entry) if entry else None,
         "sealed_hash": entry.get("window_hash"),
