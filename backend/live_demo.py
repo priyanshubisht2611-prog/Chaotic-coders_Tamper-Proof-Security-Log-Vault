@@ -16,8 +16,8 @@ never deleted. To keep your real vault untouched, point the demo at another
 folder:  SENTINEL_DATA_DIR=/tmp/sv-demo python backend/live_demo.py
 
 With a chain: start "npx hardhat node" and deploy the contract first (see the
-blockchain README). Use a freshly deployed contract: window ids restart at 0
-after a reset, so anchors from an earlier run would collide with new windows.
+blockchain README). Window ids continue after a reset (they are never reused),
+so the anchors of earlier runs stay valid and never collide with new windows.
 
 This module also provides tamper_window() and archive_and_reset(), used by the
 API (/api/simulate-attack and the dual-custody "reset_demo" action).
@@ -27,6 +27,7 @@ import random
 import shutil
 import sys
 import time
+import warnings
 from datetime import datetime, timezone
 
 import chain_client
@@ -41,11 +42,25 @@ CHAIN_FILE = config.CHAIN_FILE
 STATE_FILE = config.STATE_FILE
 ARCHIVE_DIR = config.ARCHIVE_DIR
 
-# Files that make up one "vault run" and are archived by archive_and_reset().
-# API keys, the audit trail, pending approvals, push tokens and the contract
-# deployment stay in place: moving them would lock admins out, break the
-# audit chain that records this very reset, or lose the contract address.
-VAULT_FILES = [LOG_FILE, CHAIN_FILE, STATE_FILE, config.CLOUD_SYNC_STATE_FILE]
+# archive_and_reset() moves EVERYTHING in the data folder into the archive,
+# except these, which must survive a reset:
+#   api_keys.json         moving it would lock every admin out
+#   audit_log.jsonl       the hash-chained audit trail that records this very reset
+#   pending_approvals.json  the dual-custody approval that triggered the reset
+#   fcm_tokens.json       registered push-notification devices
+#   deployment.json       the contract address (else the chain looks offline)
+#   archived_runs.json    keeps window ids unique across resets (see hash_windows)
+#   archive/              earlier archives
+# Lock files (*.lock) and in-flight temp files (.tmp-*) also stay.
+KEEP_ON_RESET = {
+    os.path.basename(config.API_KEYS_FILE),
+    os.path.basename(config.AUDIT_FILE),
+    os.path.basename(config.PENDING_FILE),
+    os.path.basename(config.FCM_TOKENS_FILE),
+    os.path.basename(config.DEPLOYMENT_FILE),
+    os.path.basename(hash_windows.ARCHIVED_RUNS_FILE),
+    os.path.basename(ARCHIVE_DIR),
+}
 
 TAMPER_MARKER = " [TAMPERED_BY_DEMO]"
 
@@ -112,7 +127,8 @@ def tamper_window(window_id=None):
         line_index = n // 2
         original = lines[start + line_index]
         lines[start + line_index] = vault_hash.canonical_line(original) + TAMPER_MARKER + "\n"
-        state_io.write_text(LOG_FILE, "".join(lines))
+        # Write bytes, so every other line keeps its exact original bytes.
+        state_io.write_bytes(LOG_FILE, vault_hash.encode_log_text("".join(lines)))
     return {"window_id": window_id, "line_index": line_index}
 
 
@@ -127,10 +143,53 @@ def _move(src, dst):
     shutil.move(src, dst)
 
 
+def _files_to_archive():
+    """Names in DATA_DIR that archive_and_reset() moves (see KEEP_ON_RESET)."""
+    if not os.path.isdir(config.DATA_DIR):
+        return []
+    return sorted(name for name in os.listdir(config.DATA_DIR)
+                  if name not in KEEP_ON_RESET
+                  and not name.endswith(".lock") and not name.startswith(".tmp-"))
+
+
+def _first_id_after_anchors():
+    """First window id after every window anchored on-chain (0 if none or offline)."""
+    client, _ = chain_client.get_client()
+    if client is None:
+        return 0
+    try:
+        return max([int(b["last_window_id"]) + 1 for b in client.anchored_batches()] + [0])
+    except Exception as e:  # chain trouble must not block a reset; local ids still count
+        print(f"[live_demo] could not read on-chain batches during reset: {e}")
+        return 0
+
+
+def _next_free_window_id(chain, after_anchors):
+    """First window id that no earlier run has used, locally OR on-chain.
+    Anchors cannot be removed from the blockchain, so a reused id would make
+    an honest new window look TAMPERED and could never be anchored.
+    hash_state.json also counts: it remembers ids whose records were deleted."""
+    ids = [hash_windows.first_window_id(), after_anchors]
+    ids += [e["window_id"] + 1 for e in chain if isinstance(e, dict) and isinstance(e.get("window_id"), int)]
+    try:
+        cached = state_io.read_json(STATE_FILE, default={}).get("next_window_id")
+    except (ValueError, AttributeError):
+        cached = None
+    if isinstance(cached, int) and not isinstance(cached, bool):
+        ids.append(cached)
+    return max(ids)
+
+
 def archive_and_reset():
-    """Move the vault files into ARCHIVE_DIR/<UTC timestamp>/ and start a fresh,
-    consistent vault: empty logs.txt, empty hash_chain.json and a hash_state.json
-    that starts at byte 0 / window 0, so new logs are sealed from the start.
+    """Move the data folder contents (except KEEP_ON_RESET) into
+    ARCHIVE_DIR/<UTC timestamp>/ and start a fresh, consistent vault: empty
+    logs.txt, empty hash_chain.json and a hash_state.json at byte 0.
+
+    Window ids do NOT restart at 0: the archived run's id range is recorded in
+    archived_runs.json and new windows continue after it, so they never collide
+    with anchors that are already on the blockchain. The windows that were
+    already TAMPERED/MISSING are recorded too, so the fresh vault does not keep
+    reporting them, while any later change to the archive is still caught.
     Evidence is moved, never deleted. Returns {"archived_to": path}."""
     config.ensure_data_dir()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -140,27 +199,56 @@ def archive_and_reset():
         target = os.path.join(ARCHIVE_DIR, f"{stamp}-{suffix}")
         suffix += 1
     os.makedirs(target)
+    after_anchors = _first_id_after_anchors()      # network calls: done before taking the locks
+    # Problems the admins archive knowingly (e.g. the windows attacked in a demo).
+    # Archived windows are still re-verified later; only a CHANGE is reported.
+    known_problems = {str(w["window_id"]): w["status"] for w in vc.get_report()["windows"]
+                      if w["status"] in (vc.TAMPERED, vc.MISSING)}
 
     # Same lock order everywhere that needs both: chain first, then log.
     with state_io.locked(CHAIN_FILE), state_io.locked(LOG_FILE):
-        for path in VAULT_FILES:
-            if os.path.exists(path):
-                _move(path, os.path.join(target, os.path.basename(path)))
+        try:
+            old_chain = state_io.read_json(CHAIN_FILE, default=[])
+        except ValueError:          # a corrupt chain is archived as-is
+            old_chain = []
+        if not isinstance(old_chain, list):
+            old_chain = []
+        runs = hash_windows.load_archived_runs()
+        first_id = hash_windows.first_window_id(runs)
+        next_id = _next_free_window_id(old_chain, after_anchors)
+
+        for name in _files_to_archive():
+            _move(os.path.join(config.DATA_DIR, name), os.path.join(target, name))
+        runs.append({
+            "first_window_id": first_id,
+            "next_window_id": next_id,
+            "archived_to": os.path.relpath(target, config.DATA_DIR).replace(os.sep, "/"),
+            "archived_at": hash_windows.utc_now_iso(),
+            "known_problems": known_problems,
+        })
+        state_io.write_json(hash_windows.ARCHIVED_RUNS_FILE, runs)
         state_io.write_text(LOG_FILE, "")
         state_io.write_json(CHAIN_FILE, [])
-        state_io.write_json(STATE_FILE, dict(hash_windows.EMPTY_STATE))
+        state_io.write_json(STATE_FILE, {"last_position": 0, "next_window_id": next_id})
     return {"archived_to": target}
 
 
 def reset_state():
-    """Old name kept for old callers. It now archives instead of deleting."""
-    return archive_and_reset()
+    """DEPRECATED, does nothing. It used to wipe (later: archive) the live vault
+    and was called by the old /api/simulate-attack whenever no window was
+    INTACT, which offline is every time. A reset now happens only through the
+    dual-custody "reset_demo" action (archive_and_reset)."""
+    warnings.warn("live_demo.reset_state() no longer changes the vault; "
+                  "use archive_and_reset() via the reset_demo approval", DeprecationWarning, stacklevel=2)
 
 
 def seal_window(window_id=None, previous_hash=None, num_lines=5):
-    """Old signature kept for old callers. window_id and previous_hash are
-    ignored: the sealer takes them from hash_chain.json. Returns the new hash."""
-    return seal_demo_window(num_lines)["window_hash"]
+    """DEPRECATED, does nothing: an API must never add fabricated demo lines to
+    the live vault. Returns the current last window hash (what the old callers
+    passed on as previous_hash)."""
+    warnings.warn("live_demo.seal_window() no longer writes demo lines; "
+                  "use seal_demo_window() in the demo script only", DeprecationWarning, stacklevel=2)
+    return hash_windows.get_last_hash(state_io.read_json(CHAIN_FILE, default=[]))
 
 
 # ---- the scripted demo -----------------------------------------------------------
@@ -233,27 +321,22 @@ def main():
     print(f"  Previous files moved to {archive_and_reset()['archived_to']} (nothing deleted).")
 
     client, reason = chain_client.get_client()
-    if client is not None:
-        try:
-            if client.anchored_batches():
-                print("  WARNING: this contract already holds anchors from an earlier run.")
-                print("  Window ids restart at 0, so those anchors will collide with the new")
-                print("  windows. Redeploy the contract (or restart the node) for a clean demo.")
-        except Exception as e:
-            print(f"  (could not list existing anchors: {e})")
 
     heading("STEP 1: generating and sealing 3 log windows")
+    sealed_ids = []
     for _ in range(3):
         entry = seal_demo_window(5)
+        sealed_ids.append(entry["window_id"])
         print(f"  Window {entry['window_id']} sealed: {entry['num_lines']} lines, "
               f"hash {entry['window_hash'][:16]}...")
+    first_id = sealed_ids[0]        # ids continue after earlier (archived) runs
 
     anchored = anchor(client, reason)
 
     baseline = print_statuses("STEP 2: baseline verification")
-    attack_modify_line(0)
+    attack_modify_line(first_id)
     after_edit = print_statuses("STEP 3: verification after attack 1 (modified line)")
-    last_id = max(after_edit)
+    last_id = sealed_ids[-1]
     attack_delete_window(last_id)
     after_delete = print_statuses("STEP 4: verification after attack 2 (deleted window record)")
 
@@ -267,10 +350,10 @@ def main():
         print("  - Windows were NOT anchored on a blockchain (it was not available).")
     print("  - Baseline: " + ", ".join(f"window {i} {w['status']}" for i, w in sorted(baseline.items())))
 
-    edited = after_edit.get(0)
+    edited = after_edit.get(first_id)
     if edited and edited["status"] == vc.TAMPERED:
         how = "the on-chain anchor" if edited["anchored"] else "its local seal (no on-chain anchor)"
-        print(f"  - The modified line was caught: window 0 is TAMPERED, by comparison with {how}.")
+        print(f"  - The modified line was caught: window {first_id} is TAMPERED, by comparison with {how}.")
     else:
         print("  - The modified line was NOT caught (unexpected; check the output above).")
 

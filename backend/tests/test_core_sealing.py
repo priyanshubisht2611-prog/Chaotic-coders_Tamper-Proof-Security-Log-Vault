@@ -30,6 +30,34 @@ def test_whitespace_inside_a_line_is_evidence():
     assert vault_hash.window_hash(prev, ["x\r\n"]) == vault_hash.window_hash(prev, ["x\n"])
 
 
+def test_only_one_line_ending_is_removed():
+    """Review finding: rstrip("\\r\\n") also ate extra CRs, so "amount=100\\r\\r\\r" verified."""
+    prev = vault_hash.GENESIS_HASH
+    assert vault_hash.canonical_line("amount=100\r\r\r\n") == "amount=100\r\r"
+    assert vault_hash.window_hash(prev, ["amount=100\r\r\r\n"]) != vault_hash.window_hash(prev, ["amount=100\n"])
+
+
+def test_invalid_utf8_byte_and_replacement_character_hash_differently():
+    """Review finding: a lossy decode hashed byte FF and a real U+FFFD the same."""
+    prev = vault_hash.GENESIS_HASH
+    real_fffd = vault_hash.split_log_lines("user=\ufffd ok\n".encode("utf-8"))
+    broken_byte = vault_hash.split_log_lines(b"user=\xff ok\n")
+    assert vault_hash.window_hash(prev, real_fffd) != vault_hash.window_hash(prev, broken_byte)
+    # Decoding keeps every byte, so encoding gives back the original file.
+    raw = b"ok\n\xff\xfe bad\n\xc3\xa9 fine\n"
+    assert vault_hash.encode_log_text("".join(vault_hash.split_log_lines(raw))) == raw
+
+
+def test_valid_utf8_hash_is_unchanged_by_the_byte_exact_encoding():
+    """For normal (valid UTF-8) logs, v2 is exactly sha256 of the canonical JSON."""
+    import hashlib
+    import json
+    lines = ["caf\u00e9 user=\u00fc\n", "plain\n"]
+    payload = json.dumps({"v": 2, "prev": "p", "lines": ["caf\u00e9 user=\u00fc", "plain"]},
+                         ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    assert vault_hash.window_hash("p", lines) == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def test_split_log_lines_only_splits_on_newline():
     data = "one\u2028still one\nsecond\npartial".encode("utf-8")
     assert vault_hash.split_log_lines(data) == ["one\u2028still one\n", "second\n", "partial"]
@@ -41,10 +69,40 @@ def test_seal_writes_v2_entry_with_iso_utc_timestamp(vault):
     entry = seal(vault, "line a", "line b")
     assert entry["hash_version"] == 2
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", entry["timestamp"])
+    assert entry["window_start"] is None and entry["window_end"] == entry["timestamp"]
     assert entry["window_hash"] == vault_hash.window_hash(vault_hash.GENESIS_HASH, ["line a", "line b"])
     assert read_chain(vault) == [entry]
     second = seal(vault, "line c")
     assert second["window_id"] == 1 and second["previous_hash"] == entry["window_hash"]
+    assert second["window_start"] == entry["window_end"]     # lines came after the previous seal
+
+
+def test_tampering_invalid_bytes_on_disk_is_detected(vault):
+    """End to end: U+FFFD sealed, then replaced on disk by byte FF; or extra CRs appended."""
+    vault.config.ensure_data_dir()
+    with open(vault.config.LOG_FILE, "wb") as f:
+        f.write("user=\ufffd ok\n".encode("utf-8") + b"amount=100\n")
+    vault.hash_windows.seal_once()
+    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
+    with open(vault.config.LOG_FILE, "wb") as f:
+        f.write(b"user=\xff ok\namount=100\n")
+    assert vault.statuses() == [(0, "TAMPERED")]
+    with open(vault.config.LOG_FILE, "wb") as f:
+        f.write("user=\ufffd ok\n".encode("utf-8") + b"amount=100\r\r\r\n")
+    assert vault.statuses() == [(0, "TAMPERED")]
+
+
+def test_line_with_invalid_utf8_can_be_sealed_verified_and_tampered(vault):
+    vault.config.ensure_data_dir()
+    with open(vault.config.LOG_FILE, "wb") as f:
+        f.write(b"bad \xff byte\nsecond\nthird\n")
+    entry = vault.hash_windows.seal_once()
+    assert entry["lines"][0] == "bad \ufffd byte"           # readable copy only
+    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
+    vault.live_demo.tamper_window(0)                         # changes line 1 only
+    with open(vault.config.LOG_FILE, "rb") as f:
+        assert f.read().startswith(b"bad \xff byte\n")       # other bytes kept exactly
+    assert vault.statuses() == [(0, "TAMPERED")]
 
 
 def test_nothing_new_seals_nothing(vault):
@@ -83,7 +141,9 @@ def test_edited_line_length_does_not_confuse_the_sealer(vault):
     assert entry["lines"] == ["new line"]
 
 
-def test_archive_and_reset_moves_evidence_and_restarts_ids(vault):
+def test_archive_and_reset_moves_evidence_and_continues_ids(vault):
+    """Ids are never reused after a reset (review finding: reused ids collided
+    with the old run's on-chain anchors)."""
     seal(vault, "old 1", "old 2")
     seal(vault, "old 3")
     result = vault.live_demo.archive_and_reset()
@@ -93,21 +153,90 @@ def test_archive_and_reset_moves_evidence_and_restarts_ids(vault):
         assert f.read() == "old 1\nold 2\nold 3\n"      # nothing was deleted
     assert len(state_io.read_json(os.path.join(archived, "hash_chain.json"))) == 2
     assert read_chain(vault) == []
-    assert state_io.read_json(vault.config.STATE_FILE) == {"last_position": 0, "next_window_id": 0}
+    assert state_io.read_json(vault.config.STATE_FILE) == {"last_position": 0, "next_window_id": 2}
+    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    assert [(r["first_window_id"], r["next_window_id"]) for r in runs] == [(0, 2)]
+    assert os.path.normpath(os.path.join(vault.data_dir, runs[0]["archived_to"])) == os.path.normpath(archived)
 
     entry = seal(vault, "new run")
-    assert entry["window_id"] == 0 and entry["previous_hash"] == vault_hash.GENESIS_HASH
-    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
+    assert entry["window_id"] == 2 and entry["previous_hash"] == vault_hash.GENESIS_HASH
+    assert vault.statuses() == [(2, "PENDING_ANCHOR")]
+
+    vault.live_demo.archive_and_reset()                   # a second reset continues again
+    assert seal(vault, "third run")["window_id"] == 3
 
 
-def test_archive_keeps_credentials_and_audit_trail(vault):
+def test_reset_with_chain_new_windows_are_pending_then_intact(vault):
+    """Review finding (must-fix): after reset_demo with a chain, honest new
+    windows were TAMPERED, old ids MISSING, and nothing could be anchored."""
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w} a", f"w{w} b")
+    fake.anchor_pending(read_chain(vault))
+    assert vault.statuses() == [(0, "INTACT"), (1, "INTACT"), (2, "INTACT")]
+
+    vault.live_demo.archive_and_reset()
+    entry = seal(vault, "fresh line after reset")
+    assert entry["window_id"] == 3
+    assert vault.statuses() == [(3, "PENDING_ANCHOR")]     # archived windows verified, not MISSING
+    assert fake.anchor_pending(read_chain(vault))["anchored"] == [3]
+    report = vault.verification_core.get_report()
+    assert [(w["window_id"], w["status"]) for w in report["windows"]] == [(3, "INTACT")]
+    assert report["chain"]["reason"] is None
+
+
+def test_reset_continues_after_anchors_even_if_local_records_were_lost(vault):
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w}")
+    fake.anchor_pending(read_chain(vault))
+    state_io.write_json(vault.config.CHAIN_FILE, [])        # local records gone before the reset
+    vault.live_demo.archive_and_reset()
+    assert seal(vault, "new")["window_id"] == 3
+
+
+def test_tampering_with_an_archived_run_is_still_detected(vault):
+    fake = vault.use_chain()
+    for w in range(2):
+        seal(vault, f"w{w} a", f"w{w} b")
+    fake.anchor_pending(read_chain(vault))
+    archived = vault.live_demo.archive_and_reset()["archived_to"]
+
+    with open(os.path.join(archived, "logs.txt"), "r+b") as f:
+        data = f.read().replace(b"w1 a", b"w1 X")
+        f.seek(0)
+        f.write(data)
+    windows = vault.verification_core.get_report()["windows"]
+    assert [(w["window_id"], w["status"]) for w in windows] == [(1, "TAMPERED")]
+    assert windows[0]["reason"].startswith("Archived in archive/")
+
+    os.remove(os.path.join(archived, "hash_chain.json"))
+    assert vault.statuses() == [(0, "MISSING"), (1, "MISSING")]
+
+
+def test_removing_archived_runs_file_does_not_hide_anchored_windows(vault):
+    fake = vault.use_chain()
+    seal(vault, "a")
+    fake.anchor_pending(read_chain(vault))
+    vault.live_demo.archive_and_reset()
+    os.remove(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    assert vault.statuses() == [(0, "MISSING")]
+
+
+def test_archive_moves_the_data_folder_but_keeps_what_must_survive(vault):
     seal(vault, "x")
-    for name in ("api_keys.json", "audit_log.jsonl"):
+    keep = ("api_keys.json", "audit_log.jsonl", "pending_approvals.json", "fcm_tokens.json", "deployment.json")
+    for name in keep + ("cloud_sync_state.json", "some_other_state.json"):
         with open(os.path.join(vault.data_dir, name), "w") as f:
             f.write("{}\n")
-    vault.live_demo.archive_and_reset()
-    assert os.path.exists(os.path.join(vault.data_dir, "api_keys.json"))
-    assert os.path.exists(os.path.join(vault.data_dir, "audit_log.jsonl"))
+    archived = vault.live_demo.archive_and_reset()["archived_to"]
+    for name in keep + ("archived_runs.json", "archive"):
+        assert os.path.exists(os.path.join(vault.data_dir, name)), name
+    for name in ("logs.txt", "hash_chain.json", "hash_state.json", "cloud_sync_state.json",
+                 "some_other_state.json"):
+        assert os.path.exists(os.path.join(archived, name)), name
+    assert not os.path.exists(os.path.join(vault.data_dir, "some_other_state.json"))
+    assert not any(n.endswith(".lock") for n in os.listdir(archived))
 
 
 def test_two_resets_in_the_same_instant_get_separate_folders(vault):
@@ -169,6 +298,19 @@ def test_window_seconds_comes_from_env(vault, monkeypatch):
         reload_core()
 
 
+def test_window_seconds_flag_removed_so_status_cannot_disagree(vault):
+    """--window-seconds changed the sealer but not /api/status window_seconds."""
+    with pytest.raises(SystemExit):
+        vault.hash_windows.main(["--window-seconds", "5", "--once"])
+
+
+def test_windows_end_on_wall_clock_boundaries(vault):
+    f = vault.hash_windows.seconds_until_next_boundary
+    assert f(3600 * 10 + 600, 3600) == 3000
+    assert f(3600 * 10, 3600) == 3600
+    assert f(95.5, 30) == 24.5
+
+
 def test_no_hardcoded_test_window_value():
     import hash_windows
     with open(hash_windows.__file__, encoding="utf-8") as f:
@@ -207,6 +349,35 @@ def test_concurrent_appends_do_not_corrupt_lines(vault):
     assert all(re.fullmatch(r"writer=\d seq=\d+ x{200}", l) for l in lines)
 
 
+def test_status_never_sees_a_reset_half_done(vault):
+    """get_report() reads the vault under the chain lock, so a concurrent
+    archive_and_reset() cannot show the old chain with the new, empty logs."""
+    errors = []
+    stop = threading.Event()
+
+    def resetter():
+        try:
+            for i in range(8):
+                seal(vault, f"run {i} line a", f"run {i} line b")
+                vault.live_demo.archive_and_reset()
+        finally:
+            stop.set()
+
+    def reader():
+        while not stop.is_set():
+            report = vault.verification_core.get_report()
+            bad = [w for w in report["windows"] if w["status"] not in ("PENDING_ANCHOR",)]
+            if bad or "Local vault error" in (report["chain"]["reason"] or ""):
+                errors.append((bad, report["chain"]["reason"]))
+
+    threads = [threading.Thread(target=resetter), threading.Thread(target=reader)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
 def test_sealing_while_logs_are_written_seals_every_line_once(vault):
     stop = threading.Event()
 
@@ -231,3 +402,38 @@ def test_sealing_while_logs_are_written_seals_every_line_once(vault):
     assert sum(e["num_lines"] for e in chain) == 120
     assert [e["window_id"] for e in chain] == list(range(len(chain)))
     assert all(s == "PENDING_ANCHOR" for _, s in vault.statuses())
+
+
+def test_problems_known_at_reset_are_not_reported_again_but_changes_are(vault):
+    fake = vault.use_chain()
+    for w in range(3):
+        seal(vault, f"w{w} a", f"w{w} b")
+    fake.anchor_pending(read_chain(vault))
+    vault.live_demo.tamper_window(1)                       # a demo attack before the reset
+    archived = vault.live_demo.archive_and_reset()["archived_to"]
+    runs = state_io.read_json(vault.hash_windows.ARCHIVED_RUNS_FILE)
+    assert runs[0]["known_problems"] == {"1": "TAMPERED"}
+    assert vault.statuses() == []                          # a fresh start
+
+    chain = state_io.read_json(os.path.join(archived, "hash_chain.json"))
+    state_io.write_json(os.path.join(archived, "hash_chain.json"), chain[:1])   # erase 1 and 2
+    assert vault.statuses() == [(1, "MISSING"), (2, "MISSING")]
+
+
+def test_corrupt_archived_runs_file_is_reported_not_raised(vault):
+    seal(vault, "a")
+    with open(vault.hash_windows.ARCHIVED_RUNS_FILE, "w") as f:
+        f.write('[{"first_window_id": "zero"}]')
+    report = vault.verification_core.get_report()
+    assert "archived_runs.json is unreadable" in report["chain"]["reason"]
+    assert vault.verify.main() == 1
+
+
+def test_reset_does_not_reuse_the_id_of_a_deleted_newest_record(vault):
+    """Offline, hash_state.json still remembers an id whose record was deleted;
+    it may already be anchored, so it must not be handed out again."""
+    for w in range(3):
+        seal(vault, f"w{w}")
+    vault.live_demo.attack_delete_window(2)
+    vault.live_demo.archive_and_reset()
+    assert seal(vault, "new")["window_id"] == 3

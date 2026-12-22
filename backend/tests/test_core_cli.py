@@ -120,10 +120,34 @@ def test_live_demo_archives_previous_vault_instead_of_deleting(vault, capsys):
         assert f.read() == "precious evidence\n"
 
 
-def test_legacy_reset_state_and_seal_window_still_work(vault):
-    seal(vault, "old")
-    vault.live_demo.reset_state()                       # archives, never deletes
-    assert read_chain(vault) == []
-    h = vault.live_demo.seal_window(0, "", num_lines=3)
-    assert read_chain(vault)[0]["window_hash"] == h
-    assert vault.statuses() == [(0, "PENDING_ANCHOR")]
+def test_legacy_shims_never_touch_the_vault(vault):
+    """Review finding: the old /api/simulate-attack called reset_state() and
+    seal_window() whenever no window was INTACT (offline: always), archiving the
+    live vault and filling it with fabricated lines. They now change nothing."""
+    import pytest
+    seal(vault, "real evidence 1", "real evidence 2")
+    with open(vault.config.LOG_FILE, "rb") as f:
+        logs_before = f.read()
+    chain_before = read_chain(vault)
+    with pytest.warns(DeprecationWarning):
+        vault.live_demo.reset_state()
+    with pytest.warns(DeprecationWarning):
+        h = vault.live_demo.seal_window(0, "", num_lines=5)
+    assert h == chain_before[-1]["window_hash"]
+    with open(vault.config.LOG_FILE, "rb") as f:
+        assert f.read() == logs_before
+    assert read_chain(vault) == chain_before
+    assert not os.path.exists(vault.config.ARCHIVE_DIR)
+
+
+def test_live_demo_twice_on_the_same_chain(vault, capsys):
+    """Ids continue after the demo's reset, so a second run on the same contract
+    is clean too (it used to collide with the first run's anchors)."""
+    vault.use_chain()
+    vault.live_demo.main()
+    capsys.readouterr()
+    assert vault.live_demo.main() == 0
+    out = capsys.readouterr().out
+    assert "Baseline: window 3 INTACT, window 4 INTACT, window 5 INTACT" in out
+    assert "window 3 is TAMPERED, by comparison with the on-chain anchor" in out
+    assert "deleted window 5 was caught as MISSING" in out
