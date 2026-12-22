@@ -63,3 +63,8 @@ api_keys.json
 Thumbs.db
 .idea/
 .vscode/
+
+# Sentinel Vault runtime state (logs, chain, keys, deployments, archives)
+data/
+blockchain/contract_address.txt
+*.lock
