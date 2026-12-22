@@ -71,6 +71,7 @@ export const Toast: React.FC<ToastProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -12, scale: 0.95 }}
             transition={{ duration: 0.25, ease: 'easeOut' }}
+            data-toast-type={type}
             className={`pointer-events-auto max-w-md min-w-[300px] p-4 rounded-xl bg-[#0d1527]/95 backdrop-blur-xl border ${style.border} text-white font-sans text-sm flex items-start justify-between gap-3 shadow-2xl relative overflow-hidden`}
           >
             <div className="flex items-start space-x-3">

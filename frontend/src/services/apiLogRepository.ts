@@ -1,148 +1,113 @@
 /**
- * apiLogRepository.ts
+ * apiLogRepository.ts — LogRepository backed by the Flask API (docs/API.md).
  *
- * A real implementation of LogRepository that talks to the Flask backend.
- *
- * - getWindows()  → GET /api/status  (maps ApiWindowResult → LogWindow)
- * - tamperWindow() → POST /api/simulate-attack (Flask picks the target, we map back)
- * - deleteWindow() → Not directly supported by Flask; we fake a local delete after
- *                    verifying against /api/status so the UI stays in sync.
- * - verifyAll()   → GET /api/status  (always returns fresh server truth)
- * - reset()       → Not directly supported; re-fetches /api/status
- *
- * The repository exposes its own `simulateAttack` and `cloudSync` helpers so
- * the store (or UI) can call them directly and get back rich metadata.
+ * The server is the only source of truth: after any action the store
+ * re-reads /api/status instead of patching windows locally.
  */
-
-import { LogWindow, WindowStatus } from '@/types/log';
-import { LogRepository } from './logRepository';
+import { LogWindow, VaultSnapshot, WindowStatus } from '@/types/log';
+import { AttackResult, LogRepository, ResetResult, ThreatReport } from './logRepository';
 import {
+  ApiStatusResponse,
+  ApiWindow,
+  ApiWindowStatus,
   fetchStatus,
+  fetchUserScores,
+  requestAction,
   simulateAttack,
-  ApiWindowResult,
-  ApiSimulateAttackResponse,
-  ApiCloudSyncResponse,
-  triggerCloudSync,
 } from './apiClient';
 
-// The Flask demo API key (matches api_auth.py load_api_keys hardcoded keys).
-// In production this should come from an env var or secure config.
-const DEMO_API_KEY = 'sk_demo_sec_999';
+const STATUS_MAP: Record<ApiWindowStatus, WindowStatus> = {
+  INTACT: 'intact',
+  TAMPERED: 'tampered',
+  MISSING: 'missing',
+  PENDING_ANCHOR: 'pending_anchor',
+};
 
-// ─── Mapping helpers ────────────────────────────────────────────────────────────
-
-function mapStatus(flaskStatus: ApiWindowResult['status']): WindowStatus {
-  switch (flaskStatus) {
-    case 'INTACT':
-      return 'intact';
-    case 'TAMPERED':
-      return 'tampered';
-    case 'MISSING':
-      return 'missing';
-    case 'NOT_ON_CHAIN':
-      return 'missing'; // treat not-on-chain as missing in UI
-    default:
-      return 'intact';
+export function mapStatus(status: ApiWindowStatus): WindowStatus {
+  const mapped = STATUS_MAP[status];
+  if (!mapped) {
+    // Fail loudly rather than showing an unknown state as "intact".
+    throw new Error(`Unknown window status from backend: ${String(status)}`);
   }
+  return mapped;
 }
 
-function windowFromApiResult(r: ApiWindowResult, index: number): LogWindow {
-  // Flask doesn't return time ranges per window, so we synthesise them
-  // based on a 5-minute-per-window cadence anchored to today 12:00 UTC.
-  const baseMs = new Date().setUTCHours(12, 0, 0, 0);
-  const start = new Date(baseMs + index * 5 * 60 * 1000).toISOString();
-  const end = new Date(baseMs + (index + 1) * 5 * 60 * 1000).toISOString();
-  const hash =
-    r.on_chain_hash ||
-    r.onchain_hash ||
-    r.recomputed_hash ||
-    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+/** Start of a window = its end - window_seconds; null when either is unknown.
+ * Only used when the backend does not send window_start (the first window). */
+export function windowStartBefore(end: string | null, windowSeconds: number | null): string | null {
+  if (!end || !windowSeconds) return null;
+  const ms = Date.parse(end);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms - windowSeconds * 1000).toISOString();
+}
 
+export function windowFromApi(w: ApiWindow, windowSeconds: number | null): LogWindow {
+  // The backend's `timestamp` is the SEAL time, i.e. the end of the window:
+  // the lines were appended between window_start (the previous seal) and it.
+  const end = w.window_end ?? w.timestamp ?? null;
   return {
-    id: r.window_id,
-    start,
+    id: w.window_id,
+    start: w.window_start ?? windowStartBefore(end, windowSeconds),
     end,
-    hash,
-    anchoredAt: end,
-    status: mapStatus(r.status),
-    detectedAt: r.status !== 'INTACT' ? new Date().toISOString() : undefined,
+    status: mapStatus(w.status),
+    reason: w.reason ?? null,
+    numLines: w.num_lines ?? 0,
+    hashVersion: w.hash_version ?? null,
+    sealedHash: w.sealed_hash ?? null,
+    recomputedHash: w.recomputed_hash ?? null,
+    anchoredHash: w.anchored_hash ?? null,
+    anchored: Boolean(w.anchored),
+    batchId: w.batch_id ?? null,
   };
 }
 
-// ─── Repository ─────────────────────────────────────────────────────────────────
+export function snapshotFromApi(data: ApiStatusResponse): VaultSnapshot {
+  const windowSeconds = data.window_seconds ?? null;
+  const chain = data.chain ?? { connected: false, chain_id: null, address: null, reason: null };
+  const windows = (data.windows ?? []).map((w) => windowFromApi(w, windowSeconds));
+  return {
+    windows,
+    windowSeconds,
+    chain: {
+      connected: Boolean(chain.connected),
+      chainId: chain.chain_id ?? null,
+      address: chain.address ?? null,
+      reason: chain.reason ?? null,
+    },
+    generatedAt: data.generated_at ?? null,
+    emptyReason:
+      windows.length === 0
+        ? (data.warning ?? null) ||
+          'The backend has not sealed any log windows yet. Start the log generator and ' +
+            'wait for the first window to close (window length: ' +
+            (windowSeconds ? `${windowSeconds} s` : 'unknown') +
+            ').'
+        : null,
+  };
+}
 
 export class ApiLogRepository implements LogRepository {
-  /** Fetch all windows from the Flask /api/status endpoint */
-  async getWindows(): Promise<LogWindow[]> {
-    const data = await fetchStatus();
-    return data.windows.map((w, i) => windowFromApiResult(w, i));
+  readonly mode = 'live' as const;
+
+  async getSnapshot(): Promise<VaultSnapshot> {
+    return snapshotFromApi(await fetchStatus());
   }
 
-  /**
-   * Simulate a tamper attack via Flask.
-   * Flask picks the most-recently-intact window; we return its updated LogWindow.
-   */
-  async tamperWindow(_id: number): Promise<LogWindow> {
-    let attackResult: ApiSimulateAttackResponse;
-    try {
-      attackResult = await simulateAttack(DEMO_API_KEY);
-    } catch {
-      // If API key fails, fall through and re-verify
-      attackResult = { success: false, message: 'Attack simulation unavailable' };
-    }
-
-    // Re-fetch status so our in-memory view reflects server truth
-    const statusData = await fetchStatus();
-    const attackedWindow = attackResult.window_id !== undefined
-      ? statusData.windows.find((w) => w.window_id === attackResult.window_id)
-      : statusData.windows.find((w) => w.status === 'TAMPERED');
-
-    if (attackedWindow) {
-      const idx = statusData.windows.indexOf(attackedWindow);
-      const res = windowFromApiResult(attackedWindow, idx);
-      return { ...res, id: _id };
-    }
-
-    // Fallback: return a synthetic tampered window for the requested id
-    return {
-      id: _id,
-      start: new Date().toISOString(),
-      end: new Date().toISOString(),
-      hash: 'tampered-hash',
-      anchoredAt: new Date().toISOString(),
-      status: 'tampered',
-      detectedAt: new Date().toISOString(),
-    };
+  async simulateAttack(windowId?: number): Promise<AttackResult> {
+    const res = await simulateAttack(windowId);
+    return { windowId: res.window_id, lineIndex: res.line_index ?? null };
   }
 
-  /** Mark a window as missing locally; Flask doesn't expose a delete endpoint */
-  async deleteWindow(id: number): Promise<number> {
-    // Nothing to call on the server — the store already updates the local state
-    return id;
+  /** Live reset is never immediate: it becomes a dual-custody request. */
+  async resetDemo(): Promise<ResetResult> {
+    const res = await requestAction('reset_demo', { reason: 'Reset requested from dashboard' });
+    return { kind: 'approval_requested', approval: res.approval };
   }
 
-  /** Re-verify all windows against the server */
-  async verifyAll(): Promise<LogWindow[]> {
-    const data = await fetchStatus();
-    return data.windows.map((w, i) => windowFromApiResult(w, i));
-  }
-
-  /**
-   * Reset: re-fetch live state from server.
-   * Note: Flask has no reset endpoint; this simply re-reads /api/status.
-   */
-  async reset(): Promise<LogWindow[]> {
-    const data = await fetchStatus();
-    return data.windows.map((w, i) => windowFromApiResult(w, i));
-  }
-
-  // ── Extra capabilities not on the base interface ──────────────────────────
-
-  /** Trigger the Flask cloud-sync endpoint */
-  async cloudSync(): Promise<ApiCloudSyncResponse> {
-    return triggerCloudSync(DEMO_API_KEY);
+  async getThreats(): Promise<ThreatReport> {
+    const res = await fetchUserScores();
+    return { scores: res.scores ?? [], alerts: res.alerts ?? [] };
   }
 }
 
-/** Singleton real API repository */
 export const apiLogRepository = new ApiLogRepository();

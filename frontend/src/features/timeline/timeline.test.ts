@@ -4,72 +4,60 @@ import {
   selectIntactCount,
   selectTamperedCount,
   selectMissingCount,
+  selectPendingCount,
 } from '@/store/useVaultStore';
-import { MockLogRepository } from '@/services/mockLogRepository';
 import { formatTickTime } from './TimeAxis';
+import { formatUtc, formatWindowLength, shortHash } from './statusStyles';
+import { resetStoreForDemo } from '@/test/storeHelpers';
 
-describe('Timeline Feature Logic', () => {
+describe('Timeline logic', () => {
   beforeEach(async () => {
-    useVaultStore.getState().setRepository(new MockLogRepository());
-    await useVaultStore.getState().reset();
+    resetStoreForDemo();
     await useVaultStore.getState().fetchWindows();
   });
 
-  it('correctly formats tick times from ISO strings', () => {
+  it('formats tick times in UTC and tolerates missing times', () => {
     expect(formatTickTime('2026-10-27T12:00:00Z')).toBe('12:00');
     expect(formatTickTime('2026-10-27T14:35:00Z')).toBe('14:35');
-    expect(formatTickTime('invalid-time')).toBe('invalid-time'.substring(11, 16));
+    expect(formatTickTime(null)).toBe('--:--');
   });
 
-  it('initializes with 12 intact windows and correct summary counts', () => {
-    const state = useVaultStore.getState();
-    expect(state.windows).toHaveLength(12);
-    expect(selectIntactCount(state)).toBe(12);
-    expect(selectTamperedCount(state)).toBe(0);
-    expect(selectMissingCount(state)).toBe(0);
+  it('formats window lengths from window_seconds', () => {
+    expect(formatWindowLength(3600)).toBe('1 h');
+    expect(formatWindowLength(300)).toBe('5 min');
+    expect(formatWindowLength(30)).toBe('30 s');
+    expect(formatWindowLength(null)).toBe('unknown length');
   });
 
-  it('updates summary counters and window status when tampering window 7', async () => {
-    await useVaultStore.getState().tamperWindow(7);
-    const state = useVaultStore.getState();
-
-    expect(selectIntactCount(state)).toBe(11);
-    expect(selectTamperedCount(state)).toBe(1);
-    expect(selectMissingCount(state)).toBe(0);
-
-    const win7 = state.windows.find((w) => w.id === 7);
-    expect(win7?.status).toBe('tampered');
+  it('formats UTC timestamps and short hashes', () => {
+    expect(formatUtc('2026-12-22T09:00:00Z')).toBe('2026-12-22 09:00:00 UTC');
+    expect(formatUtc(null)).toBe('Not recorded');
+    expect(shortHash('abcdef0123456789')).toBe('abcdef01…');
+    expect(shortHash(null)).toBe('—');
   });
 
-  it('updates summary counters when deleting a window', async () => {
-    await useVaultStore.getState().deleteWindow(3);
-    const state = useVaultStore.getState();
-
-    expect(selectIntactCount(state)).toBe(11);
-    expect(selectTamperedCount(state)).toBe(0);
-    expect(selectMissingCount(state)).toBe(1);
-
-    const win3 = state.windows.find((w) => w.id === 3);
-    expect(win3?.status).toBe('missing');
+  it('counts each status, including pending anchors', () => {
+    const s = useVaultStore.getState();
+    expect(selectIntactCount(s)).toBe(10);
+    expect(selectPendingCount(s)).toBe(2);
+    expect(selectTamperedCount(s)).toBe(0);
+    expect(selectMissingCount(s)).toBe(0);
   });
 
-  it('updates hoveredId and selectedId correctly in store', () => {
-    expect(useVaultStore.getState().hoveredId).toBeNull();
-    expect(useVaultStore.getState().selectedId).toBeNull();
+  it('updates counts after an attack on a chosen window', async () => {
+    useVaultStore.getState().setSelectedId(7);
+    await useVaultStore.getState().runSimulation('tamper');
+    const s = useVaultStore.getState();
+    expect(selectIntactCount(s)).toBe(9);
+    expect(selectTamperedCount(s)).toBe(1);
+  });
 
+  it('tracks hovered and selected ids', () => {
     useVaultStore.getState().setHoveredId(5);
-    expect(useVaultStore.getState().hoveredId).toBe(5);
-
     useVaultStore.getState().setSelectedId(5);
+    expect(useVaultStore.getState().hoveredId).toBe(5);
     expect(useVaultStore.getState().selectedId).toBe(5);
-
     useVaultStore.getState().setHoveredId(null);
     expect(useVaultStore.getState().hoveredId).toBeNull();
-  });
-
-  it('generates proper aria-label shape for accessibility: Window HH:mm-HH:mm, status', () => {
-    const win = useVaultStore.getState().windows[0];
-    const ariaLabel = `Window ${formatTickTime(win.start)}-${formatTickTime(win.end)}, ${win.status}`;
-    expect(ariaLabel).toBe('Window 12:00-12:05, intact');
   });
 });

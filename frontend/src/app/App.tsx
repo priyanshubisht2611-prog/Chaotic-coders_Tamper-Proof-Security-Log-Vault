@@ -1,9 +1,12 @@
 import React, { useCallback, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { Monitor } from 'lucide-react';
 import { Hero } from '@/features/hero/Hero';
 import { Timeline } from '@/features/timeline/Timeline';
 import { AttackOverlay } from '@/features/attack/AttackOverlay';
 import { SimulationConfirmModal } from '@/features/verification/SimulationConfirmModal';
+import { ResetRequestConfirmModal } from '@/features/verification/ResetRequestConfirmModal';
+import { SignInDialog } from '@/features/auth/SignInDialog';
 import { Toast } from '@/shared/ui/Toast';
 import { CursorFollower } from '@/shared/ui/CursorFollower';
 import { useVaultStore } from '@/store/useVaultStore';
@@ -19,23 +22,21 @@ export const App: React.FC = () => {
   const setPendingSimulationAction = useVaultStore((s) => s.setPendingSimulationAction);
   const glitchActive = useVaultStore((s) => s.glitchActive);
   const toastMessage = useVaultStore((s) => s.toastMessage);
+  const toastType = useVaultStore((s) => s.toastType);
   const setToastMessage = useVaultStore((s) => s.setToastMessage);
+  const dataMode = useVaultStore((s) => s.dataMode);
 
-  const handleSimulateAttack = useCallback(() => {
-    if (skipSimulationConfirm) {
-      triggerModification('tamper');
-    } else {
-      setPendingSimulationAction('tamper');
-    }
-  }, [skipSimulationConfirm, triggerModification, setPendingSimulationAction]);
-
-  const handleSimulateDeletion = useCallback(() => {
-    if (skipSimulationConfirm) {
-      triggerModification('delete');
-    } else {
-      setPendingSimulationAction('delete');
-    }
-  }, [skipSimulationConfirm, triggerModification, setPendingSimulationAction]);
+  // Same store action as the control bar buttons, so both entry points behave identically.
+  const askSimulation = useCallback(
+    (kind: 'tamper' | 'delete') => {
+      if (skipSimulationConfirm) void triggerModification(kind);
+      else setPendingSimulationAction(kind);
+    },
+    [skipSimulationConfirm, triggerModification, setPendingSimulationAction],
+  );
+  const handleSimulateAttack = useCallback(() => askSimulation('tamper'), [askSimulation]);
+  const handleSimulateDeletion = useCallback(() => askSimulation('delete'), [askSimulation]);
+  const closeToast = useCallback(() => setToastMessage(null), [setToastMessage]);
 
   const handleCloseAttack = useCallback(() => {
     setIsAttackOverlayOpen(false);
@@ -46,26 +47,29 @@ export const App: React.FC = () => {
   }, [setHeroVideoPlaying]);
 
   return (
-    <>
+    // reducedMotion="user": framer-motion skips transform animations when the OS asks for less motion.
+    <MotionConfig reducedMotion="user">
       {/* Custom Glowing Cursor Follower (Phase 5) */}
       <CursorFollower />
 
       {/* Operational Safeguard Confirmation Modal for Destructive Testing */}
       <SimulationConfirmModal />
+      <ResetRequestConfirmModal />
+      <SignInDialog />
 
       {/* 0.4s Red Glitch overlay on non-cinematic modifications */}
       {glitchActive && (
         <div
           aria-hidden="true"
-          className="fixed inset-0 z-[9998] pointer-events-none bg-[#e11d2e]/30 border-4 border-[#e11d2e] animate-pulse"
+          className="fixed inset-0 z-[9998] pointer-events-none bg-[#e11d2e]/30 border-4 border-[#e11d2e] motion-safe:animate-pulse"
         />
       )}
 
-      {/* Global Toast for modifications and resets */}
+      {/* Global toast; the store sets its style with the message (success, error, ...) */}
       <Toast
         message={toastMessage}
-        onClose={() => setToastMessage(null)}
-        type="error"
+        onClose={closeToast}
+        type={toastType}
         duration={5000}
       />
 
@@ -107,7 +111,7 @@ export const App: React.FC = () => {
         {/* Hero Section */}
         <Hero
           onSimulateAttack={handleSimulateAttack}
-          onSimulateDeletion={handleSimulateDeletion}
+          onSimulateDeletion={dataMode === 'demo' ? handleSimulateDeletion : undefined}
           onHeroPlaying={handleHeroPlaying}
         />
 
@@ -116,9 +120,9 @@ export const App: React.FC = () => {
 
         {/* Footer */}
         <footer className="w-full py-8 border-t border-white/5 text-center text-xs text-vault-muted font-mono">
-          TAMPER-PROOF SECURITY LOG VAULT // INDEPENDENT HASH VERIFICATION
+          SENTINEL VAULT // SHA-256 HASH-CHAINED WINDOWS, ANCHORED ON-CHAIN IN MERKLE BATCHES
         </footer>
       </div>
-    </>
+    </MotionConfig>
   );
 };

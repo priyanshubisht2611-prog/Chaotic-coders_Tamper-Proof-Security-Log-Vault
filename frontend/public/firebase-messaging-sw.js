@@ -1,89 +1,74 @@
 /**
- * firebase-messaging-sw.js — Service Worker for Sentinel Vault FCM
+ * firebase-messaging-sw.js — Service Worker for Sentinel Vault push notifications.
  *
- * This file MUST be served from the root URL (/firebase-messaging-sw.js).
- * It handles push notifications when the Sentinel Vault tab is closed/backgrounded.
+ * Served from /firebase-messaging-sw.js. It shows breach alerts while the tab is
+ * closed or in the background.
  *
- * NOTE: Service workers cannot access import.meta.env or Vite env vars.
- * The Firebase config is injected at dev/build time via the Vite plugin defined
- * in vite.config.ts (see __FIREBASE_CONFIG__ global replacement).
- * In development, Vite reads VITE_FIREBASE_* from frontend/.env.local.
- *
- * VAPID key is used only by the client SDK (firebase.ts), NOT here.
+ * Service workers cannot read import.meta.env, so vite.config.ts (via
+ * tooling/swConfig.ts) fills in two placeholders below when it serves (dev) or
+ * copies (build) this file:
+ *   - the Firebase web config, from the VITE_FIREBASE_* values in .env.local
+ *   - the installed `firebase` package version, so this worker loads the same
+ *     SDK version as the app bundle
+ * The app only registers this worker when Firebase is configured
+ * (src/services/firebase.ts), and nothing is downloaded from the CDN unless a
+ * projectId is set.
  */
 
-// ── Firebase SDK via CDN ───────────────────────────────────────────────────────
-importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js');
-importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging-compat.js');
+const FIREBASE_SDK_VERSION = '__FIREBASE_SDK_VERSION__';
 
-// ── Firebase Config ───────────────────────────────────────────────────────────
-// These are injected by Vite at build time from VITE_FIREBASE_* env vars.
-// The __FIREBASE_SW_CONFIG__ token is replaced by vite.config.ts.
-// If running without Vite (e.g. in production dist), the config is embedded directly.
 const firebaseConfig = self.__FIREBASE_SW_CONFIG__ || {
-  apiKey:            "",
-  authDomain:        "",
-  projectId:         "",
-  storageBucket:     "",
-  messagingSenderId: "",
-  appId:             "",
+  apiKey: '',
+  authDomain: '',
+  projectId: '',
+  storageBucket: '',
+  messagingSenderId: '',
+  appId: '',
 };
 
-// Only initialise if we have a valid projectId — avoids crashing in demo mode
-if (firebaseConfig.projectId) {
+if (firebaseConfig.projectId && !FIREBASE_SDK_VERSION.startsWith('__')) {
+  importScripts(`https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-app-compat.js`);
+  importScripts(`https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-messaging-compat.js`);
+
   firebase.initializeApp(firebaseConfig);
   const messaging = firebase.messaging();
 
-  // ── Background Message Handler ───────────────────────────────────────────────
   messaging.onBackgroundMessage((payload) => {
-    console.log('[sentinel-sw] Background message:', payload);
-
-    const title = payload.notification?.title || '🚨 Sentinel Vault Alert';
+    const title = (payload.notification && payload.notification.title) || 'Sentinel Vault alert';
     const options = {
-      body: payload.notification?.body || 'Anomaly detected in your security log vault.',
-      icon: '/favicon.ico',
-      badge: '/favicon.ico',
+      body:
+        (payload.notification && payload.notification.body) ||
+        'An integrity problem was detected in the security log vault.',
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
       tag: 'sentinel-vault-alert',
       renotify: true,
-      requireInteraction: true,
-      vibrate: [300, 100, 300, 100, 300],
-      data: {
-        url: self.location.origin,
-        ...(payload.data || {}),
-      },
+      data: Object.assign({ url: self.location.origin }, payload.data || {}),
       actions: [
-        { action: 'investigate', title: '🔍 Investigate Now' },
-        { action: 'dismiss',     title: 'Dismiss' },
+        { action: 'investigate', title: 'Investigate' },
+        { action: 'dismiss', title: 'Dismiss' },
       ],
     };
-
     self.registration.showNotification(title, options);
   });
 
-  // ── Notification Click Handler ─────────────────────────────────────────────
   self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     if (event.action === 'dismiss') return;
 
-    const targetUrl = event.notification.data?.url || self.location.origin;
-
+    const targetUrl = (event.notification.data && event.notification.data.url) || self.location.origin;
     event.waitUntil(
-      clients
-        .matchAll({ type: 'window', includeUncontrolled: true })
-        .then((clientList) => {
-          // Focus existing tab if open
-          for (const client of clientList) {
-            if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-              return client.focus();
-            }
+      clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+        for (const client of clientList) {
+          if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+            return client.focus();
           }
-          // Otherwise open a new tab
-          if (clients.openWindow) {
-            return clients.openWindow(targetUrl);
-          }
-        })
+        }
+        if (clients.openWindow) return clients.openWindow(targetUrl);
+        return undefined;
+      }),
     );
   });
 } else {
-  console.warn('[sentinel-sw] Firebase projectId not configured — background push disabled.');
+  console.warn('[sentinel-sw] Firebase not configured: background push disabled.');
 }

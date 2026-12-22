@@ -10,13 +10,11 @@ export interface ButtonProps extends Omit<HTMLMotionProps<'button'>, 'children'>
   className?: string;
 }
 
-export const Button: React.FC<ButtonProps> = ({
-  variant = 'primary',
-  children,
-  className,
-  disabled,
-  ...props
-}) => {
+/** Forwards its ref so dialogs can put initial focus on a specific button. */
+export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  { variant = 'primary', children, className, disabled, ...props },
+  ref,
+) {
   const baseStyles =
     'relative inline-flex items-center justify-center font-heading text-sm uppercase tracking-wider px-6 py-3 rounded-lg font-bold transition-opacity focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-[#070b14] disabled:opacity-50 disabled:cursor-not-allowed';
 
@@ -31,6 +29,7 @@ export const Button: React.FC<ButtonProps> = ({
 
   return (
     <motion.button
+      ref={ref}
       whileHover={disabled ? undefined : { scale: 1.03 }}
       whileTap={disabled ? undefined : { scale: 0.97 }}
       transition={{ duration: 0.15 }}
@@ -41,4 +40,4 @@ export const Button: React.FC<ButtonProps> = ({
       {children}
     </motion.button>
   );
-};
+});

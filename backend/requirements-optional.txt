@@ -1,0 +1,5 @@
+# Optional integrations. The backend runs without them and reports them as
+# "not configured" instead of pretending they work.
+#   pip install -r backend/requirements-optional.txt
+boto3>=1.34,<2             # POST /api/cloud-sync (needs SENTINEL_S3_BUCKET + AWS credentials)
+firebase-admin>=6.5,<8     # push notifications (needs SENTINEL_FIREBASE_CREDENTIALS)

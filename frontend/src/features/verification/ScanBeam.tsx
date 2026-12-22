@@ -5,11 +5,12 @@ import { useVaultStore } from '@/store/useVaultStore';
 export const ScanBeam: React.FC = () => {
   const isScanning = useVaultStore((s) => s.isScanning);
   const scanningIndex = useVaultStore((s) => s.scanningIndex);
+  const total = useVaultStore((s) => s.windows.length);
 
   if (!isScanning) return null;
 
   return (
-    <div className="absolute inset-0 z-30 pointer-events-none overflow-hidden rounded-2xl">
+    <div className="absolute inset-0 z-30 pointer-events-none overflow-hidden rounded-2xl" aria-hidden="true">
       {/* Background Subtle Scanner Tint */}
       <div className="absolute inset-0 bg-emerald-500/5 transition-opacity duration-300" />
 
@@ -26,7 +27,7 @@ export const ScanBeam: React.FC = () => {
 
         {/* Floating Scanner Badge */}
         <div className="absolute top-4 left-3 whitespace-nowrap px-2.5 py-1 rounded-md bg-[#070b14]/95 border border-emerald-400/60 shadow-[0_0_15px_rgba(16,185,129,0.4)] text-emerald-400 font-mono text-[11px] font-bold tracking-wider">
-          Scanning window {scanningIndex ?? 1}/12
+          Scanning window #{scanningIndex ?? '-'} of {total}
         </div>
       </motion.div>
     </div>

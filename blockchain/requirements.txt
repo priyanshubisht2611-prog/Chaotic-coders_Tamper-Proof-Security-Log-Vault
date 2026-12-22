@@ -1,0 +1,4 @@
+# Python dependencies of the blockchain scripts and backend/chain_client.py.
+# Tested with web3 8.0.0; web3 7.x also works (hashes are normalised with
+# vault_hash.from_bytes32, so the HexBytes.hex() change between versions is harmless).
+web3>=7,<9

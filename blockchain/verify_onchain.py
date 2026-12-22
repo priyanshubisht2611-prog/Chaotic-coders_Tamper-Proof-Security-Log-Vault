@@ -1,64 +1,39 @@
-import hashlib
-import json
+"""
+Check the local evidence against the on-chain anchors.
+
+    python blockchain/verify_onchain.py          # from any directory
+
+This prints verification_core.get_report(), the same report as
+backend/verify.py and /api/status, so the scripts and the dashboard can never
+disagree. For every anchored window it compares the hash recomputed from
+logs.txt and the sealed hash in hash_chain.json with the anchor; anchored
+windows whose local record was deleted are listed too (the window list comes
+from the contract, not from the local file), and windows of runs archived by
+reset_demo are re-verified from their archive folder.
+
+The difference from backend/verify.py: this script needs the chain. Without
+it, verify.py still checks the local seals; this script stops with exit 2.
+
+Exit codes: 0 nothing TAMPERED or MISSING, 1 tampering found (or a local state
+file is unreadable), 2 chain unavailable.
+"""
 import os
-from web3 import Web3
+import sys
 
-RPC_URL = "http://127.0.0.1:8545"
-ARTIFACT_PATH = os.path.join("blockchain", "artifacts", "contracts", "LogVault.sol", "LogVault.json")
-ADDRESS_PATH = os.path.join("blockchain", "contract_address.txt")
-CHAIN_FILE = "hash_chain.json"
-LOG_FILE = "logs.txt"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backend"))
 
-def recompute_hash(lines, previous_hash_hex):
-    combined = previous_hash_hex + "".join(lines)
-    return hashlib.sha256(combined.encode()).hexdigest()
+import verification_core  # noqa: E402
+import verify  # noqa: E402  (backend/verify.py)
+
 
 def main():
-    w3 = Web3(Web3.HTTPProvider(RPC_URL))
+    report = verification_core.get_report()
+    if not report["chain"]["connected"]:
+        print(f"ERROR: the chain is not available: {report['chain']['reason']}")
+        return 2
+    print("\n".join(verify.format_report(report)))
+    return verify.exit_code(report)
 
-    if not w3.is_connected():
-        print("ERROR: Could not connect to local blockchain at " + RPC_URL)
-        return
-
-    with open(ADDRESS_PATH, "r") as f:
-        contract_address = f.read().strip()
-
-    with open(ARTIFACT_PATH, "r") as f:
-        artifact = json.load(f)
-
-    contract = w3.eth.contract(address=contract_address, abi=artifact["abi"])
-
-    with open(CHAIN_FILE, "r") as f:
-        chain = json.load(f)
-
-    with open(LOG_FILE, "r") as f:
-        all_lines = f.readlines()
-
-    print(f"Verifying {len(chain)} windows against on-chain records...\n")
-
-    position = 0
-    for entry in chain:
-        window_id = entry["window_id"]
-        num_lines = entry["num_lines"]
-        previous_hash = entry["previous_hash"]
-
-        window_lines = all_lines[position : position + num_lines]
-        position += num_lines
-
-        recomputed_hex = recompute_hash(window_lines, previous_hash)
-
-        onchain_hash, onchain_prev, onchain_ts, onchain_lines, exists = contract.functions.getWindow(window_id).call()
-
-        if not exists:
-            print(f"Window {window_id}: NOT ON-CHAIN (never anchored)")
-            continue
-
-        onchain_hash_hex = onchain_hash.hex()
-
-        if recomputed_hex == onchain_hash_hex:
-            print(f"Window {window_id}: INTACT (matches blockchain record)")
-        else:
-            print(f"Window {window_id}: TAMPERED  (on-chain: {onchain_hash_hex[:16]}..., current logs: {recomputed_hex[:16]}...)")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
