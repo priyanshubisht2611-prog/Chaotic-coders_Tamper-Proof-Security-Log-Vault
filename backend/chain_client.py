@@ -27,8 +27,10 @@ hashes are "0x"-prefixed (the format block explorers use).
 Requires web3>=7,<9 (see blockchain/requirements.txt). Without it get_client()
 returns (None, reason) instead of raising.
 """
+import contextlib
 import json
 import os
+from urllib.parse import urlsplit
 
 import config
 import state_io
@@ -52,6 +54,9 @@ MISSING_LOCALLY = "MISSING_LOCALLY"
 # fall back to the node's unlocked accounts when no private key is configured.
 LOCAL_DEV_CHAIN_IDS = (31337, 1337)
 RPC_TIMEOUT_SECONDS = 5
+# How long anchor_pending waits for another anchoring run (API or CLI) to finish
+# before giving up with a ChainError. Kept short so an API request never hangs.
+ANCHOR_LOCK_TIMEOUT_SECONDS = 10
 
 
 class ChainError(Exception):
@@ -66,6 +71,15 @@ class ChainError(Exception):
 def _require_web3():
     if Web3 is None:
         raise ChainError("web3 is not installed. Run: pip install -r blockchain/requirements.txt")
+
+
+def parse_hash(value):
+    """Normalise a window hash to lowercase 64-char hex without "0x".
+    Raises ValueError for anything that is not a 32-byte hex hash, e.g. a
+    corrupted seal in hash_chain.json."""
+    if not isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"Expected a hex hash, got {type(value).__name__}")
+    return vault_hash.to_bytes32(vault_hash.from_bytes32(value)).hex()
 
 
 def leaf_hash(window_id, window_hash_hex):
@@ -129,19 +143,47 @@ def load_artifact():
         return json.load(f)
 
 
+def redact_url(url):
+    """scheme://host[:port] only. Hosted RPC URLs usually carry the provider's
+    API key in the path or query (e.g. .../v2/<key>), and our error messages
+    reach the public /api/status route, so they must never show the full URL."""
+    try:
+        parts = urlsplit(str(url))
+        host = parts.hostname or ""
+        if ":" in host:              # IPv6 literal
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "<invalid RPC URL>"
+    if not parts.scheme or not host:
+        return "<RPC URL>"
+    return f"{parts.scheme}://{host}{port}"
+
+
+def safe_message(error):
+    """str(error) with the configured RPC URL redacted (requests/web3 errors
+    often quote the full request URL)."""
+    text = str(error)
+    url = str(config.RPC_URL or "")
+    if url:
+        text = text.replace(url.rstrip("/"), redact_url(url))
+    return text
+
+
 def connect_web3(rpc_url=None):
     """A connected Web3 instance for config.RPC_URL, or ChainError."""
     _require_web3()
     url = rpc_url or config.RPC_URL
+    shown = redact_url(url)
     w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": RPC_TIMEOUT_SECONDS}))
     if not w3.is_connected():
         raise ChainError(
-            f"Cannot reach the blockchain node at {url}. "
+            f"Cannot reach the blockchain node at {shown}. "
             "For local development start one with: cd blockchain && npx hardhat node")
     expected = config.EXPECTED_CHAIN_ID
     if expected is not None and w3.eth.chain_id != expected:
         raise ChainError(
-            f"The node at {url} is chain {w3.eth.chain_id}, but SENTINEL_CHAIN_ID is {expected}")
+            f"The node at {shown} is chain {w3.eth.chain_id}, but SENTINEL_CHAIN_ID is {expected}")
     return w3
 
 
@@ -149,9 +191,17 @@ def signing_account(w3):
     """Who signs transactions:
     - SENTINEL_ANCHOR_PRIVATE_KEY if set (works on any network), else
     - the node's first unlocked account, but only on a local dev chain, else
-    - None (the client can still read and verify, but not anchor)."""
+    - None (the client can still read and verify, but not anchor).
+    Raises ChainError if SENTINEL_ANCHOR_PRIVATE_KEY is set but malformed; the
+    message never contains the key itself."""
     if config.ANCHOR_PRIVATE_KEY:
-        return Account.from_key(config.ANCHOR_PRIVATE_KEY)
+        try:
+            return Account.from_key(config.ANCHOR_PRIVATE_KEY)
+        except Exception:
+            # `from None`: the original error could quote (part of) the key.
+            raise ChainError(
+                "SENTINEL_ANCHOR_PRIVATE_KEY is not a valid private key "
+                "(expected 64 hex characters, optionally with 0x)") from None
     if w3.eth.chain_id in LOCAL_DEV_CHAIN_IDS:
         accounts = w3.eth.accounts
         if accounts:
@@ -191,7 +241,7 @@ def send_transaction(w3, account, tx_builder, abi=None):
     except (ContractCustomError, ContractLogicError) as e:
         raise ChainError(f"Transaction rejected by the contract: {explain_revert(e, abi)}") from e
     except Exception as e:   # e.g. insufficient funds, nonce too low, node went away
-        raise ChainError(f"Transaction failed: {type(e).__name__}: {e}") from e
+        raise ChainError(f"Transaction failed: {type(e).__name__}: {safe_message(e)}") from e
     if receipt["status"] != 1:
         raise ChainError(f"Transaction {Web3.to_hex(tx_hash)} reverted")
     return receipt
@@ -226,12 +276,14 @@ class ChainClient:
 
     chain_id = None       # int
     address = None        # checksum address string
+    signer_error = None   # why there is no signer (e.g. malformed key), or None
 
-    def __init__(self, w3, contract, account=None, deploy_block=0):
+    def __init__(self, w3, contract, account=None, deploy_block=0, signer_error=None):
         self.w3 = w3
         self.contract = contract
         self.account = account            # LocalAccount, unlocked address, or None (read-only)
         self.deploy_block = deploy_block  # where to start scanning for events
+        self.signer_error = signer_error
         self.chain_id = w3.eth.chain_id
         self.address = contract.address
 
@@ -275,6 +327,8 @@ class ChainClient:
         """window_hashes: {window_id: current hex hash recomputed from the logs}.
         A value of None means "the record exists but its hash cannot be
         recomputed" (e.g. log lines gone) and is treated like a missing window.
+        A value that is not a 32-byte hex hash (corrupted seal) is never a
+        MATCH: it is MISMATCH for anchored windows, NOT_ON_CHAIN otherwise.
 
         Returns {window_id: {"state": MATCH|MISMATCH|NOT_ON_CHAIN|MISSING_LOCALLY,
                              "batch_id": int | None,
@@ -286,8 +340,19 @@ class ChainClient:
         hashes from the BatchAnchored event (checked against the root first)
         tell exactly which windows differ. If those cannot be read, every window
         of the batch is reported MISMATCH with anchored_hash None."""
-        given = {int(k): (vault_hash.from_bytes32(v) if v else None)
-                 for k, v in window_hashes.items()}
+        given, unparsable = {}, set()
+        for k, v in window_hashes.items():
+            w = int(k)
+            if v is None or v == "":
+                given[w] = None
+                continue
+            try:
+                given[w] = parse_hash(v)
+            except ValueError:
+                # A corrupted seal is evidence of tampering, not a crash: the
+                # window is present but can never MATCH its anchor.
+                given[w] = str(v)
+                unparsable.add(w)
         result = {}
         batches = self.anchored_batches()
         event_hashes = None   # fetched lazily: only needed when a root differs
@@ -297,7 +362,8 @@ class ChainClient:
             ids = range(first, last + 1)
             local = [given.get(w) for w in ids]
 
-            if None not in local and merkle_root(first, local) == batch["merkle_root"]:
+            all_valid = None not in local and not unparsable.intersection(ids)
+            if all_valid and merkle_root(first, local) == batch["merkle_root"]:
                 for w, h in zip(ids, local):
                     result[w] = {"state": MATCH, "batch_id": batch["batch_id"], "anchored_hash": h}
                 continue
@@ -316,6 +382,8 @@ class ChainClient:
                 anchored_hash = anchored[i] if anchored else None
                 if local[i] is None:
                     state = MISSING_LOCALLY
+                elif w in unparsable:
+                    state = MISMATCH
                 elif anchored_hash is not None and local[i] == anchored_hash:
                     state = MATCH
                 else:
@@ -340,8 +408,7 @@ class ChainClient:
         not link to the last anchored hash / to each other). Anchoring a forked
         history would make the tampering permanent."""
         entries = sorted(chain_entries, key=lambda e: int(e["window_id"]))
-        # Serialise anchoring between processes (API + CLI) on this machine.
-        with state_io.locked(config.DEPLOYMENT_FILE):
+        with self._anchoring_lock():
             next_id = self.next_window_id()
             anchored_part = {int(e["window_id"]): e["window_hash"]
                              for e in entries if int(e["window_id"]) < next_id}
@@ -357,7 +424,16 @@ class ChainClient:
             self._check_pending_links(pending, next_id)
 
             ids = [int(e["window_id"]) for e in pending]
-            hashes = [vault_hash.from_bytes32(e["window_hash"]) for e in pending]
+            hashes = []
+            for e in pending:
+                try:
+                    hashes.append(parse_hash(e["window_hash"]))
+                except ValueError:
+                    raise ChainError(
+                        f"Refusing to anchor: window {e['window_id']} has a malformed "
+                        "window_hash in hash_chain.json") from None
+            if self.account is None and self.signer_error:
+                raise ChainError(f"Cannot anchor: {self.signer_error}")
             root = merkle_root(ids[0], hashes)
             call = self.contract.functions.anchorBatch(
                 ids[0], ids[-1], vault_hash.to_bytes32(root), vault_hash.to_bytes32(hashes[-1]),
@@ -366,6 +442,23 @@ class ChainClient:
             events = self.contract.events.BatchAnchored().process_receipt(receipt)
             batch_id = events[0]["args"]["batchId"] if events else self.contract.functions.batchCount().call() - 1
             return {"anchored": ids, "batch_id": batch_id, "tx_hash": Web3.to_hex(receipt["transactionHash"])}
+
+    @contextlib.contextmanager
+    def _anchoring_lock(self):
+        """Serialise anchoring between processes (API + CLI) on this machine.
+        Only a failure to GET the lock becomes a ChainError: a long-running
+        anchor holds it until its receipt arrives, which can take far longer
+        than the lock timeout on a real network."""
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(state_io.locked(config.DEPLOYMENT_FILE,
+                                                timeout=ANCHOR_LOCK_TIMEOUT_SECONDS))
+        except TimeoutError:
+            raise ChainError(
+                "Another anchoring run is in progress (the anchoring lock is held); "
+                "try again when it has finished") from None
+        with stack:
+            yield
 
     def _check_pending_links(self, pending, next_id):
         """Pending windows must be next_id, next_id+1, ... and each must chain
@@ -424,10 +517,17 @@ def get_client():
         except Exception:
             return None, (f"The contract at {address} is not a LogVault v2 contract (old version?). "
                           "Redeploy with: python blockchain/deploy.py")
-        client = ChainClient(w3, contract, signing_account(w3), int(deployment.get("deploy_block", 0)))
+        # A bad signing key must not switch off verification: fall back to a
+        # read-only client that explains the problem when asked to anchor.
+        try:
+            account, signer_error = signing_account(w3), None
+        except ChainError as e:
+            account, signer_error = None, str(e)
+        client = ChainClient(w3, contract, account, int(deployment.get("deploy_block", 0)),
+                             signer_error=signer_error)
         return client, None
     except ChainError as e:
-        return None, str(e)
+        return None, safe_message(e)
     except Exception as e:   # never let a chain problem crash the API
-        return None, f"Blockchain unavailable: {type(e).__name__}: {e}"
+        return None, f"Blockchain unavailable: {type(e).__name__}: {safe_message(e)}"
 

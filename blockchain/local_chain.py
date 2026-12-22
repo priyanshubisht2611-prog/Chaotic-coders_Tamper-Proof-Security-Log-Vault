@@ -40,26 +40,37 @@ def recompute_hashes(entries, log_lines):
     follow the previous entry's. Each window is hashed with the hash version
     and previous_hash recorded in its own entry (vault_hash.window_hash).
 
-    If a record was deleted from hash_chain.json (a gap in the window ids), we
-    no longer know how many lines the missing window had. Instead of blaming
-    every later window, we look for the line offset where the next window's
-    lines reproduce its seal and continue from there. If no offset matches,
-    the window keeps its expected position and is reported as changed."""
+    Re-synchronisation: the expected position of a window is only a guess
+    once something before it went wrong (a line was inserted or deleted, or a
+    whole record was removed from hash_chain.json). So whenever the lines at
+    the expected position do not reproduce a window's seal, we search for the
+    offset where they do, starting right after the last window that DID
+    match (lines before that are accounted for). Only the window that was
+    really touched is then reported; later intact windows match again.
+    If no offset reproduces the seal, the window keeps its expected position
+    and is reported as changed (or None if the logs end too early).
+
+    Cost: one extra scan of the remaining log per changed window, which is
+    fine for the log sizes this project handles."""
     result = {}
-    position = 0
-    expected_id = 0
+    position = 0          # where the next window is expected to start
+    verified_end = 0      # end of the last window whose lines matched its seal
     for entry in entries:
         window_id = int(entry["window_id"])
         count = int(entry["num_lines"])
-        if window_id != expected_id:
-            position = _find_offset(entry, log_lines, position)
-        expected_id = window_id + 1
+        sealed = _sealed_or_none(entry)
         lines = log_lines[position:position + count]
+        recomputed = _hash_entry(entry, lines) if len(lines) == count else None
+
+        if recomputed != sealed and sealed is not None:
+            offset = _find_offset(entry, log_lines, verified_end)
+            if offset is not None:
+                position, recomputed = offset, sealed
+
+        if recomputed is not None and recomputed == sealed:
+            verified_end = position + count
+        result[window_id] = recomputed
         position += count
-        if len(lines) < count:
-            result[window_id] = None
-            continue
-        result[window_id] = _hash_entry(entry, lines)
     return result
 
 
@@ -67,11 +78,18 @@ def _hash_entry(entry, lines):
     return vault_hash.window_hash(entry["previous_hash"], lines, version=vault_hash.entry_version(entry))
 
 
+def _sealed_or_none(entry):
+    """The entry's sealed hash as lowercase hex, or None if it is not a string
+    (a corrupted record; there is then nothing to re-synchronise on)."""
+    value = entry.get("window_hash")
+    return vault_hash.from_bytes32(value) if isinstance(value, str) and value else None
+
+
 def _find_offset(entry, log_lines, start):
-    """First offset >= start where `entry`'s lines hash to its sealed hash (else start)."""
+    """First offset >= start where `entry`'s lines hash to its sealed hash, else None."""
     count = int(entry["num_lines"])
-    sealed = vault_hash.from_bytes32(entry["window_hash"])
+    sealed = _sealed_or_none(entry)
     for offset in range(start, len(log_lines) - count + 1):
         if _hash_entry(entry, log_lines[offset:offset + count]) == sealed:
             return offset
-    return start
+    return None

@@ -255,3 +255,46 @@ def test_scripts_work_from_any_directory(data_dir, tmp_path_factory):
         f.write("tampered " + more_lines[0] + "\n" + "\n".join(more_lines[1:]) + "\n")
     refused = run_script("anchor_to_chain.py", elsewhere, data_dir)
     assert refused.returncode == 1 and "REFUSED" in refused.stdout
+
+
+def test_malformed_key_gives_a_read_only_client(client, monkeypatch):
+    entries, _ = make_chain(2)
+    client.anchor_pending(entries)
+    monkeypatch.setattr(config, "ANCHOR_PRIVATE_KEY", "0xnothex")
+    reader, reason = chain_client.get_client()
+    assert reader is not None, reason          # verification keeps working
+    assert reader.account is None and "not a valid private key" in reader.signer_error
+    assert set(states(reader.check_windows({e["window_id"]: e["window_hash"] for e in entries})).values()) == {MATCH}
+    more, _ = make_chain(1, start=2, prev=entries[-1]["window_hash"])
+    with pytest.raises(ChainError, match="Cannot anchor: SENTINEL_ANCHOR_PRIVATE_KEY"):
+        reader.anchor_pending(entries + more)
+
+
+def test_deploy_with_anchorer_saves_the_deployment_and_allows_it(data_dir):
+    extra = Account.create().address
+    record = deploy.deploy(anchorer=extra.lower())
+    assert state_io.read_json(config.DEPLOYMENT_FILE)["address"] == record["address"]
+    c, reason = chain_client.get_client()
+    assert c is not None, reason
+    assert c.contract.functions.isAnchorer(extra).call() is True
+
+
+def test_verify_script_flags_only_the_window_with_a_deleted_or_inserted_line(data_dir):
+    entries, lines = make_chain(6)
+    state_io.write_json(str(data_dir / "hash_chain.json"), entries)
+    (data_dir / "logs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert run_script("deploy.py", REPO_ROOT, data_dir).returncode == 0
+    assert run_script("anchor_to_chain.py", REPO_ROOT, data_dir).returncode == 0
+
+    second_line_of_1 = entries[0]["num_lines"] + 1
+    for change in ("delete", "insert"):
+        changed = list(lines)
+        if change == "delete":
+            del changed[second_line_of_1]
+        else:
+            changed.insert(second_line_of_1, "injected line")
+        (data_dir / "logs.txt").write_text("\n".join(changed) + "\n", encoding="utf-8")
+        verified = run_script("verify_onchain.py", REPO_ROOT, data_dir)
+        assert verified.returncode == 1, verified.stdout + verified.stderr
+        assert "Summary: 5 MATCH, 1 MISMATCH" in verified.stdout, verified.stdout
+        assert "Window    1: MISMATCH" in verified.stdout

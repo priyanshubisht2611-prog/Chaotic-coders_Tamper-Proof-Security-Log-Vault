@@ -55,8 +55,18 @@ def existing_deployment_in_use(w3):
         return False
 
 
+def checked_address(address):
+    """Checksummed form of `address`, or ChainError. Done BEFORE deploying, so a
+    typo cannot leave a deployed contract without a deployment.json."""
+    chain_client._require_web3()
+    if not chain_client.Web3.is_address(address):
+        raise ChainError(f"--anchorer {address!r} is not a valid Ethereum address")
+    return chain_client.Web3.to_checksum_address(address)
+
+
 def deploy(anchorer=None, force=False):
     """Deploy the contract and write the deployment file. Returns the record."""
+    anchorer = checked_address(anchorer) if anchorer else None
     ensure_artifact()
     w3 = chain_client.connect_web3()
     if existing_deployment_in_use(w3) and not force:
@@ -69,18 +79,14 @@ def deploy(anchorer=None, force=False):
     deployer = chain_client.account_address(account)
     artifact = chain_client.load_artifact()
 
-    print(f"Deploying LogVault to chain {w3.eth.chain_id} at {config.RPC_URL} from {deployer} ...")
+    print(f"Deploying LogVault to chain {w3.eth.chain_id} at {chain_client.redact_url(config.RPC_URL)} "
+          f"from {deployer} ...")
     factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"])
     receipt = chain_client.send_transaction(w3, account, factory.constructor(), abi=artifact["abi"])
     address = receipt["contractAddress"]
     print(f"Deployed at {address} (block {receipt['blockNumber']}, gas {receipt['gasUsed']})")
 
-    if anchorer:
-        contract = w3.eth.contract(address=address, abi=artifact["abi"])
-        chain_client.send_transaction(
-            w3, account, contract.functions.addAnchorer(w3.to_checksum_address(anchorer)), abi=artifact["abi"])
-        print(f"Added anchorer {anchorer}")
-
+    # Save the deployment first: if a later step fails, the contract is still known.
     record = {
         "address": address,
         "chain_id": w3.eth.chain_id,
@@ -92,6 +98,12 @@ def deploy(anchorer=None, force=False):
     config.ensure_data_dir()
     state_io.write_json(config.DEPLOYMENT_FILE, record)
     print(f"Deployment saved to {config.DEPLOYMENT_FILE}")
+
+    if anchorer:
+        contract = w3.eth.contract(address=address, abi=artifact["abi"])
+        chain_client.send_transaction(
+            w3, account, contract.functions.addAnchorer(anchorer), abi=artifact["abi"])
+        print(f"Added anchorer {anchorer}")
     return record
 
 
