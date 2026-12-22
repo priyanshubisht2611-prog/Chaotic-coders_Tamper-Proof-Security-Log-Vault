@@ -21,11 +21,13 @@ verification_core.get_report()  ◀── logs.txt + hash_chain.json + LogVault 
 React dashboard (Vite dev server :3000 proxies /api to Flask :5000)
 ```
 
-All runtime state is in one folder, `config.DATA_DIR` (`data/` by default,
-`SENTINEL_DATA_DIR` to override; `scripts/dev.sh` uses `data/dev`): `logs.txt`,
-`hash_chain.json`, `hash_state.json` (a cache), `deployment.json`,
-`api_keys.json`, `pending_approvals.json`, `audit_log.jsonl`,
+Runtime state is in one folder, `config.DATA_DIR` (`data/` by default,
+`SENTINEL_DATA_DIR` to override): `logs.txt`, `hash_chain.json`, `hash_state.json`
+(a cache), `deployment.json`, `api_keys.json` (path overridable with
+`SENTINEL_API_KEYS_FILE`), `pending_approvals.json`, `audit_log.jsonl`,
 `archived_runs.json`, `cloud_sync_state.json`, `fcm_tokens.json`, `archive/`.
+`scripts/dev.sh` and `dev.ps1` set the data folder to `data/dev` but keep the keys
+in `data/api_keys.json` and write the service logs to `data/logs/`.
 Every read-modify-write goes through `state_io`: atomic writes (temp file +
 `os.replace`) under a cross-process file lock.
 
@@ -78,7 +80,10 @@ known-answer Merkle vectors shared with the Python tests.
   windows do not start at `nextWindowId`, are not contiguous, or do not link to the
   last anchored hash. RPC URLs in messages are reduced to `scheme://host[:port]`.
 - `blockchain/deploy.py`, `anchor_to_chain.py`, `verify_onchain.py` are CLIs over
-  this client (exit codes 0 ok, 1 refused or tampering, 2 chain unreachable).
+  this client. Exit codes: `deploy.py` 0 ok, 1 any error (an unreachable node
+  included); `anchor_to_chain.py` 0 ok or nothing to anchor, 1 refused or unreadable local
+  chain, 2 chain or contract unreachable; `verify_onchain.py` 0 all match, 1 tampering, 2 chain
+  unavailable.
 
 ### Verifier: `backend/verification_core.py`
 
@@ -161,8 +166,8 @@ Sliding 5-minute detectors: `BRUTE_FORCE` (5+ failures against one user),
 
 React 18 + TypeScript + Vite 5, Zustand store. On start it calls `/api/status`;
 live mode shows only what the API reports and re-reads it after every action.
-Demo data (a real v2 chain made by `scripts/generate_mock_chain.py`) is used only
-when no backend answers at all. Sign-in checks a key with `/api/session` and keeps
+Demo data (a real v2 chain made by `frontend/scripts/generate_mock_chain.py`) is
+used only when no backend answers at all. Sign-in checks a key with `/api/session` and keeps
 it in `sessionStorage`. Panels: window grid and details, AI investigation, threat
 detections, dual-custody approvals, audit trail, push alerts. Details in
 [../frontend/README.md](../frontend/README.md).

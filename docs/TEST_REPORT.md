@@ -30,7 +30,7 @@ Settings: `SENTINEL_WINDOW_SECONDS=1`, `SENTINEL_DEMO_MODE=1`, API keys for
 | Step | Observed outcome |
 |---|---|
 | `blockchain/deploy.py` | LogVault deployed, gas 1,044,741 |
-| `log_generator.py` + `hash_windows.py --once` | 4 windows sealed |
+| 4 rounds of `log_generator.py --count 3 --delay 0 0` + `hash_windows.py --once --no-anchor` | windows 0..3 sealed (one per round) |
 | `blockchain/anchor_to_chain.py` | windows 0..3 anchored as batch 0 |
 | `backend/verify.py` | 4 INTACT, exit code 0 |
 | `GET /api/status` | 4 INTACT, chain connected |
@@ -49,6 +49,13 @@ Settings: `SENTINEL_WINDOW_SECONDS=1`, `SENTINEL_DEMO_MODE=1`, API keys for
 | `POST /api/cloud-sync` without S3 settings | `success: false`, `configured: false` |
 | API log | no errors |
 
+The sealing and anchoring rows were re-run on 2026-12-22 on a separate Hardhat
+node and data folder to record the exact commands: deploy (gas 1,044,741), four
+rounds sealing windows 0..3, `anchor_to_chain.py` anchoring them as batch 0, and
+`verify.py` reporting 4 INTACT with exit code 0. `hash_windows.py --once` without
+`--no-anchor` anchors right away (window 4 went into batch 1 on its own). With an
+unreachable RPC URL, `deploy.py` exits 1 and `anchor_to_chain.py` exits 2.
+
 ## Dev scripts
 
 `scripts/setup.sh` ran to completion from a clean clone in Git Bash (about
@@ -63,6 +70,14 @@ started the same services, sealed and anchored windows 0 and 1, and stopped
 everything at the end. The scripts have not been run
 on macOS or Linux.
 
+After the scripts were changed to start Vite with `--host 127.0.0.1` (re-run on
+2026-12-22): `dev.sh` started all six services, Vite listened on 127.0.0.1:3000
+only, `/api/health` through the proxy answered 200 on 127.0.0.1 and localhost, a
+request to the machine's LAN address on port 3000 got no connection, and windows
+0 and 1 were sealed and anchored as batches 0 and 1. SIGTERM to `dev.sh` stopped
+every service and freed ports 8545, 5000 and 3000. `dev.ps1 -StopAfterSeconds 40`
+exited 0, with Vite on 127.0.0.1:3000, and left no process behind.
+
 ## Issue found
 
 After an approved `reset_demo` on the same contract, the next windows (ids 3 and
@@ -70,7 +85,9 @@ After an approved `reset_demo` on the same contract, the next windows (ids 3 and
 anchor: window 3 does not link to the previous window hash". The fresh vault's
 first window starts from the genesis hash, while `anchor_pending` requires it to
 link to the last anchored hash. This needs a backend fix; until then, restart the
-demo stack (new chain) after a reset.
+demo stack on a new chain after a reset: stop `dev.sh` and any Hardhat node you
+started yourself (`dev.sh` reuses a running node and keeps its deployment), then
+start `dev.sh` again.
 
 ## Not covered
 
