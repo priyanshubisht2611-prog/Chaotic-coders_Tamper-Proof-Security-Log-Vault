@@ -29,6 +29,21 @@ def canonical_line(line):
     return line.rstrip("\r\n")
 
 
+def split_log_lines(data):
+    """Split raw logs.txt bytes into lines, keeping each trailing "\n".
+
+    Only "\n" ends a line. (str.splitlines() would also split on characters
+    such as U+2028 inside a line, so the sealer and the verifier could count
+    lines differently.) A last piece without "\n" is returned as-is: it is a
+    line still being written."""
+    text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else data
+    lines = text.split("\n")
+    result = [l + "\n" for l in lines[:-1]]
+    if lines[-1]:
+        result.append(lines[-1])
+    return result
+
+
 def window_hash(previous_hash, lines, version=HASH_VERSION):
     """Hex SHA-256 of one window.
 
