@@ -25,10 +25,17 @@ On start-up the app calls `GET /api/status`.
 
 - **Live backend**: everything shown comes from the API. After any action the
   app re-reads `/api/status` instead of changing windows in the browser.
-- **Demo data**: if the backend is unreachable the app uses sample data in the
-  browser (`src/data/mockLogs.ts`), clearly labelled "Demo data". Its hashes are
-  a real v2 hash chain made by `scripts/generate_mock_chain.py` with
+- **Demo data**: only if no backend answers at all (network error, or a reply
+  that is not JSON, such as the empty 500 the Vite dev proxy returns while
+  Flask is stopped) the app uses sample data in the browser
+  (`src/data/mockLogs.ts`), clearly labelled "Demo data". Its hashes are a real
+  v2 hash chain made by `scripts/generate_mock_chain.py` with
   `backend/vault_hash.py`. The "Demo data · retry" chip tries to connect again.
+- **Backend errors are never hidden**: if the backend answers `/api/status`
+  with an error (500, 401/403, or a window status the app does not know), the
+  app stays in live mode and shows "Could not load window status" with the
+  backend's message and a Retry button. It does not swap in healthy-looking
+  demo windows.
 
 ## Signing in (API keys)
 
@@ -43,12 +50,14 @@ Click **Sign in** in the control bar and paste the key. The app checks it with
 | Role | Can do in the dashboard |
 |---|---|
 | viewer | threat detections, audit trail, approvals list, AI investigation |
-| operator | + simulate attack (backend needs `SENTINEL_DEMO_MODE=1`), request reset, cloud sync, register push device |
+| operator | + simulate attack (backend needs `SENTINEL_DEMO_MODE=1`), request reset, cloud sync, register push device, push risk summary |
 | admin | + approve or reject requests made by someone else |
 
-**Reset in live mode** is dual custody: "Request Reset" files a `reset_demo`
-request; a different admin approves it in the **Approvals** panel and the
-backend archives the data folder (evidence is never deleted). There is no
+**Reset in live mode** is dual custody: "Request Reset" (or R) first opens a
+confirmation dialog, because the request is recorded on the server. Confirming
+files a `reset_demo` request; a different admin approves it in the
+**Approvals** panel and the backend archives the data folder (evidence is
+never deleted). With demo data, Reset restores the sample data at once. There is no
 "delete window" in live mode; "Simulate Deletion" exists only for demo data.
 
 ## Panels
@@ -63,7 +72,12 @@ backend archives the data folder (evidence is never deleted). There is no
 - **Approvals**: pending dual-custody requests, approve / reject.
 - **Audit trail**: latest actions from `GET /api/audit` and the result of
   `GET /api/audit/verify` (is the audit log's own hash chain unbroken?).
-- **Alerts & siren**: browser push via Firebase (optional) and a siren.
+- **Alerts & siren**: browser push via Firebase (optional) and a siren. The
+  panel shows `GET /api/fcm-status` (is push configured on the server, how many
+  devices are registered). Operators can **Push Risks**: `POST /api/risk-alerts`
+  sends one push summarising new high-risk users and login-attack detections.
+  A test alert or risk summary is reported as sent only when the backend says
+  at least one device received it.
 - **Export JSON**: downloads an *unsigned* snapshot of what the dashboard shows.
   It is a convenience, not proof; re-verify against the hash chain and the chain.
 
@@ -73,12 +87,20 @@ backend archives the data folder (evidence is never deleted). There is no
 - Single-key shortcuts (V verify, A attack, D demo deletion, R reset, E export,
   S cloud sync, C copy hash, arrows to move, Shift+R full reset) are ignored
   while typing or in a dialog, and can be switched off with **Shortcuts on/off**.
+  A and live-mode R open a confirmation dialog first. The only shortcut that
+  changes anything on the server directly is S (cloud sync uploads sealed
+  windows; nothing is deleted).
 - The siren never plays on its own until you turn **Sound on**; **Muted** stops it.
 - `prefers-reduced-motion` turns off the heavy animations.
 
 ## Setup
 
-Requires Node 20 or newer.
+Requires **Node 24.12 or newer** (`engines` in `package.json`). The firebase 13
+SDK in `package-lock.json` declares `node >=24.12.0` (and its OpenTelemetry
+dependencies `>=22.15.0`); on older Node, `npm ci` warns with EBADENGINE, or
+fails if `engine-strict` is set. If you must stay on Node 20/22, the
+alternative is firebase 12.x, which supports Node 20 (change `package.json`
+and regenerate the lock file).
 
 ```bash
 cd frontend
@@ -96,7 +118,7 @@ for live mode. Without it the app runs on demo data.
 | `npm run dev` | Vite dev server on port 3000 |
 | `npm run build` | type check (`tsc -b`) and production build into `dist/` (emptied first); Flask serves `dist/` |
 | `npm run lint` | ESLint, zero warnings allowed |
-| `npm test` | Vitest: 102 tests in 18 files (store, API client and repository with mocked `fetch`, components in jsdom) |
+| `npm test` | Vitest: 124 tests in 21 files (store, API client and repository with mocked `fetch`, components in jsdom) |
 | `npm run format` | Prettier |
 
 ### Environment variables (optional)
