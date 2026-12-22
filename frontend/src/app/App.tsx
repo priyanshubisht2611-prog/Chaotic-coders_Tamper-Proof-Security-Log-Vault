@@ -22,6 +22,7 @@ export const App: React.FC = () => {
   const setPendingSimulationAction = useVaultStore((s) => s.setPendingSimulationAction);
   const glitchActive = useVaultStore((s) => s.glitchActive);
   const toastMessage = useVaultStore((s) => s.toastMessage);
+  const toastType = useVaultStore((s) => s.toastType);
   const setToastMessage = useVaultStore((s) => s.setToastMessage);
   const dataMode = useVaultStore((s) => s.dataMode);
 
@@ -64,11 +65,11 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Global Toast for modifications and resets */}
+      {/* Global toast; the store sets its style with the message (success, error, ...) */}
       <Toast
         message={toastMessage}
         onClose={closeToast}
-        type="error"
+        type={toastType}
         duration={5000}
       />
 

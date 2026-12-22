@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Copy, Check, Clock, Fingerprint, Layers, Link2, AlertTriangle } from 'lucide-react';
 import { useVaultStore } from '@/store/useVaultStore';
 import { LogWindow, referenceHash } from '@/types/log';
-import { Toast } from '@/shared/ui/Toast';
+import { Toast, ToastType } from '@/shared/ui/Toast';
 import { shouldIgnoreShortcut } from '@/shared/keyboard';
 import { AiInvestigationPanel } from '@/features/investigation/AiInvestigationPanel';
 import { StatusBadge, formatTickTime, formatUtc, formatWindowLength } from './statusStyles';
@@ -83,6 +83,7 @@ export const WindowDetailsPanel: React.FC = () => {
 
   const [copied, setCopied] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastType, setToastType] = useState<ToastType>('info');
 
   const sortedWindows = useMemo(() => [...windows].sort((a, b) => a.id - b.id), [windows]);
   const selectedWindow = useMemo(
@@ -98,9 +99,11 @@ export const WindowDetailsPanel: React.FC = () => {
     try {
       await navigator.clipboard.writeText(hash);
       setCopied(true);
+      setToastType('success');
       setToastMessage(`${label} copied to clipboard`);
       setTimeout(() => setCopied(false), 2000);
     } catch {
+      setToastType('warning');
       setToastMessage('Clipboard not available: select the hash text and copy it manually');
     }
   }, []);
@@ -158,7 +161,7 @@ export const WindowDetailsPanel: React.FC = () => {
 
   return (
     <>
-      <Toast message={toastMessage} onClose={() => setToastMessage(null)} type="info" duration={5000} />
+      <Toast message={toastMessage} onClose={() => setToastMessage(null)} type={toastType} duration={5000} />
 
       <aside
         aria-label="Window details"

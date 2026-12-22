@@ -36,6 +36,7 @@ import {
   storeApiKey,
 } from '@/services/session';
 import { loadPreference, savePreference } from '@/services/preferences';
+import type { ToastType } from '@/shared/ui/Toast';
 
 const SESSION_STORAGE_KEY = 'vault_villain_played';
 
@@ -74,6 +75,13 @@ export type SimulationKind = 'tamper' | 'delete';
 const formatEventTime = (): string => new Date().toTimeString().split(' ')[0];
 
 const OFFLINE_CHAIN: ChainState = { connected: false, chainId: null, address: null, reason: null };
+
+/**
+ * State for the global toast: the message and its style. Every toast states its
+ * type, so a success (e.g. an approved request) is never shown in the red error
+ * style and an error is never shown as a success.
+ */
+export const toast = (message: string, type: ToastType) => ({ toastMessage: message, toastType: type });
 
 /** Turn any thrown value into a sentence for a toast. */
 export function describeError(err: unknown, fallback = 'Request failed'): string {
@@ -117,6 +125,8 @@ export interface VaultState {
   glitchActive: boolean;
   cardGlitchId: number | null;
   toastMessage: string | null;
+  /** Style of the global toast: success (green), error (red), warning (amber) or info (blue). */
+  toastType: ToastType;
   pendingSimulationAction: SimulationKind | null;
   skipSimulationConfirm: boolean;
   /** Live mode: the "request reset_demo" confirmation dialog is open. */
@@ -162,7 +172,8 @@ export interface VaultState {
   setVillainPlayed: (played: boolean) => void;
   setHeroVideoPlaying: (playing: boolean) => void;
   setIsAttackOverlayOpen: (open: boolean) => void;
-  setToastMessage: (msg: string | null) => void;
+  /** Show (or with null, clear) the global toast; `type` defaults to 'info'. */
+  setToastMessage: (msg: string | null, type?: ToastType) => void;
   setIsModifying: (modifying: boolean) => void;
   addEvent: (message: string, type?: VaultEvent['type']) => void;
   clearEvents: () => void;
@@ -225,9 +236,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
     const { dataMode, session } = get();
     if (dataMode === 'demo' || hasRole(session, role)) return true;
     if (!session) {
-      set({ isSignInOpen: true, toastMessage: `Sign in as ${role} or higher to ${what}.` });
+      set({ isSignInOpen: true, ...toast(`Sign in as ${role} or higher to ${what}.`, 'warning') });
     } else {
-      set({ toastMessage: `${session.principal} is ${session.role}; ${what} needs ${role}.` });
+      set(toast(`${session.principal} is ${session.role}; ${what} needs ${role}.`, 'warning'));
     }
     return false;
   };
@@ -254,6 +265,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     glitchActive: false,
     cardGlitchId: null,
     toastMessage: null,
+    toastType: 'info',
     pendingSimulationAction: null,
     skipSimulationConfirm: false,
     isResetConfirmOpen: false,
@@ -294,7 +306,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
     setHeroVideoPlaying: (playing) => set({ heroVideoPlaying: playing }),
     setIsAttackOverlayOpen: (open) => set({ isAttackOverlayOpen: open }),
-    setToastMessage: (msg) => set({ toastMessage: msg }),
+    setToastMessage: (msg, type = 'info') => set({ toastMessage: msg, toastType: type }),
     setIsModifying: (modifying) => set({ isModifying: modifying }),
     setStatusFilter: (filter) => set({ statusFilter: filter }),
     setWindowSearchQuery: (query) => set({ windowSearchQuery: query }),
@@ -357,7 +369,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const { isModifying, isScanning, villainPlayed, repository } = get();
       if (isModifying || isScanning) return;
       if (kind === 'delete' && !repository.simulateDeletion) {
-        set({ toastMessage: 'Deletion simulation exists only for demo data; the live vault never deletes from the browser.' });
+        set(toast('Deletion simulation exists only for demo data; the live vault never deletes from the browser.', 'warning'));
         return;
       }
       if (!requireRole('operator', 'run attack simulations')) return;
@@ -413,8 +425,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
             `Attack sent: window ${affectedId} was changed on the server, but its status could ` +
             `not be re-read (${rereadError}). The grid may be out of date: press Retry.`;
         }
-        set({ selectedId: affectedId, cardGlitchId: affectedId, toastMessage: message });
-        addEvent(message, rereadError ? 'warning' : kind === 'tamper' ? 'error' : 'warning');
+        // A successful simulated attack is still shown as an alarm (the point of the demo).
+        const type: ToastType = rereadError ? 'warning' : kind === 'tamper' ? 'error' : 'warning';
+        set({ selectedId: affectedId, cardGlitchId: affectedId, ...toast(message, type) });
+        addEvent(message, type);
         scrollToWindow(affectedId);
         void get().fetchThreats();
       } catch (err) {
@@ -422,7 +436,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (err instanceof ApiError && err.status === 404) {
           msg = 'Attack simulation is disabled on this backend (it needs SENTINEL_DEMO_MODE=1).';
         }
-        set({ toastMessage: msg });
+        set(toast(msg, 'error'));
         addEvent(`Simulation failed: ${msg}`, 'error');
       } finally {
         set({ isModifying: false });
@@ -449,7 +463,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         await get().fetchWindows();
         const { windows, error } = get();
         if (error) {
-          set({ toastMessage: `Verification failed: ${error}` });
+          set(toast(`Verification failed: ${error}`, 'error'));
           return;
         }
         const count = (s: WindowStatus) => windows.filter((w) => w.status === s).length;
@@ -460,8 +474,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const summary =
           `Scan complete: ${count('tampered')} tampered, ${count('missing')} missing, ` +
           `${count('intact')} intact, ${count('pending_anchor')} pending anchor`;
-        addEvent(summary, count('tampered') + count('missing') > 0 ? 'warning' : 'success');
-        set({ toastMessage: summary });
+        const type: ToastType = count('tampered') + count('missing') > 0 ? 'warning' : 'success';
+        addEvent(summary, type);
+        set(toast(summary, type));
       } finally {
         set({ isScanning: false, scanningIndex: null });
       }
@@ -490,7 +505,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             `Reset requested (approval ${result.approval.approval_id}). ` +
             'A different admin must approve it in the Approvals panel.';
           addEvent(msg, 'info');
-          set({ toastMessage: msg });
+          set(toast(msg, 'info'));
           await get().fetchApprovals();
           return;
         }
@@ -502,7 +517,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } catch (err) {
         const msg = describeError(err, 'Reset failed');
         addEvent(`Reset failed: ${msg}`, 'error');
-        set({ toastMessage: msg });
+        set(toast(msg, 'error'));
       }
     },
 
@@ -517,13 +532,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
       get().addEvent('Full reset: cinematic sequence re-enabled', 'info');
-      set({ toastMessage: 'Full reset complete. Attack cinematic re-enabled.' });
+      set(toast('Full reset complete. Attack cinematic re-enabled.', 'success'));
     },
 
     cloudSync: async () => {
       const { isSyncing, isBackendConnected, addEvent } = get();
       if (!isBackendConnected) {
-        set({ toastMessage: 'Backend offline: cloud sync unavailable' });
+        set(toast('Backend offline: cloud sync unavailable', 'warning'));
         return;
       }
       if (isSyncing) return;
@@ -533,12 +548,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       try {
         const r = await triggerCloudSync();
         const msg = `Cloud sync: ${r.synced} uploaded, ${r.skipped} skipped, ${r.failed} failed`;
-        addEvent(msg, r.failed > 0 ? 'warning' : 'success');
-        set({ toastMessage: r.message || msg });
+        const type: ToastType = r.failed > 0 ? 'warning' : 'success';
+        addEvent(msg, type);
+        set(toast(r.message || msg, type));
       } catch (err) {
         const msg = describeError(err, 'Cloud sync failed');
         addEvent(msg, 'error');
-        set({ toastMessage: msg });
+        set(toast(msg, 'error'));
       } finally {
         set({ isSyncing: false });
       }
@@ -582,7 +598,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const res = await approveAction(approvalId);
         const msg = `Approved ${res.approval.action} (${approvalId}); the backend executed it.`;
         addEvent(msg, 'success');
-        set({ toastMessage: msg });
+        set(toast(msg, 'success'));
         if (res.approval.action === 'reset_demo') {
           set({ ...CLEARED_UI, windows: [] });
           await get().fetchWindows();
@@ -590,7 +606,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } catch (err) {
         const msg = describeError(err, 'Approval failed');
         addEvent(`Approval failed: ${msg}`, 'error');
-        set({ toastMessage: msg });
+        set(toast(msg, 'error'));
       }
       await get().fetchApprovals();
     },
@@ -601,12 +617,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
       try {
         const res = await rejectAction(approvalId, reason);
         const msg = `Rejected ${res.approval.action} (${approvalId}).`;
-        addEvent(msg, 'info');
-        set({ toastMessage: msg });
+        addEvent(msg, 'success');
+        set(toast(msg, 'success'));
       } catch (err) {
         const msg = describeError(err, 'Reject failed');
         addEvent(`Reject failed: ${msg}`, 'error');
-        set({ toastMessage: msg });
+        set(toast(msg, 'error'));
       }
       await get().fetchApprovals();
     },
@@ -623,8 +639,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       if (!res.principal || !isRole(res.role)) throw new Error('Unexpected /api/session response');
       storeApiKey(key);
-      set({ session: { principal: res.principal, role: res.role }, isSignInOpen: false });
-      get().addEvent(`Signed in as ${res.principal} (${res.role})`, 'success');
+      const msg = `Signed in as ${res.principal} (${res.role})`;
+      set({ session: { principal: res.principal, role: res.role }, isSignInOpen: false, ...toast(msg, 'success') });
+      get().addEvent(msg, 'success');
       await Promise.all([get().fetchThreats(), get().fetchApprovals()]);
     },
 

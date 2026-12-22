@@ -101,9 +101,9 @@ export const ControlBar: React.FC = () => {
       anchor.remove();
       URL.revokeObjectURL(url);
       useVaultStore.getState().addEvent('Dashboard state exported (unsigned JSON)', 'info');
-      useVaultStore.getState().setToastMessage('Exported an unsigned JSON snapshot of the dashboard');
+      useVaultStore.getState().setToastMessage('Exported an unsigned JSON snapshot of the dashboard', 'success');
     } catch {
-      useVaultStore.getState().setToastMessage('Failed to export the JSON snapshot');
+      useVaultStore.getState().setToastMessage('Failed to export the JSON snapshot', 'error');
     }
   }, []);
 
