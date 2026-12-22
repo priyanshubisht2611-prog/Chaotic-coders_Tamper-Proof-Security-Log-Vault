@@ -1,76 +1,67 @@
-import json
-import os
-from web3 import Web3
+"""
+Anchor every sealed window that is not on chain yet, as ONE Merkle batch.
 
-RPC_URL = "http://127.0.0.1:8545"
-ARTIFACT_PATH = os.path.join("blockchain", "artifacts", "contracts", "LogVault.sol", "LogVault.json")
-ADDRESS_PATH = os.path.join("blockchain", "contract_address.txt")
-CHAIN_FILE = "hash_chain.json"
+    python blockchain/anchor_to_chain.py         # from any directory
+
+Refuses (exit code 1, nothing anchored) when
+  - a pending window's log lines no longer match its seal (we must not make
+    tampered evidence permanent), or
+  - the local chain conflicts with what is already anchored (a sealed hash was
+    rewritten, windows are missing, or the chain was forked/reset).
+Exit code 2 means the chain or contract is not reachable.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backend"))
+
+import chain_client  # noqa: E402
+import local_chain  # noqa: E402
+from chain_client import ChainError  # noqa: E402
+
+
+def check_pending_against_logs(entries, next_window_id):
+    """Window ids >= next_window_id whose logs do not reproduce their seal."""
+    pending = [e for e in entries if int(e["window_id"]) >= next_window_id]
+    recomputed = local_chain.recompute_hashes(entries, local_chain.read_log_lines())
+    sealed = local_chain.sealed_hashes(pending)
+    return [w for w, h in sealed.items() if recomputed.get(w) != h]
+
 
 def main():
-    w3 = Web3(Web3.HTTPProvider(RPC_URL))
+    client, reason = chain_client.get_client()
+    if client is None:
+        print(f"ERROR: {reason}")
+        return 2
+    try:
+        entries = local_chain.load_entries()
+    except ValueError as e:
+        print(f"ERROR: {e}")
+        return 1
+    if not entries:
+        print("Nothing to anchor: hash_chain.json has no windows yet.")
+        return 0
 
-    if not w3.is_connected():
-        print("ERROR: Could not connect to local blockchain at " + RPC_URL)
-        print("Make sure 'npx hardhat node' is running in another terminal.")
-        return
+    try:
+        bad = check_pending_against_logs(entries, client.next_window_id())
+        if bad:
+            print(f"REFUSED: the log lines of window(s) {bad} no longer match their seal; "
+                  "run blockchain/verify_onchain.py and investigate before anchoring.")
+            return 1
+        result = client.anchor_pending(entries)
+    except ChainError as e:
+        print(f"REFUSED: {e}")
+        return 1
 
-    if not os.path.exists(ADDRESS_PATH):
-        print("ERROR: contract_address.txt not found. Run deploy.py first.")
-        return
+    if not result["anchored"]:
+        print(f"Nothing to anchor: all {len(entries)} local window(s) are already on chain.")
+        return 0
+    ids = result["anchored"]
+    print(f"Anchored windows {ids[0]}..{ids[-1]} ({len(ids)} window(s)) as batch {result['batch_id']}")
+    print(f"  contract {client.address} on chain {client.chain_id}")
+    print(f"  tx {result['tx_hash']}")
+    return 0
 
-    with open(ADDRESS_PATH, "r") as f:
-        contract_address = f.read().strip()
-
-    with open(ARTIFACT_PATH, "r") as f:
-        artifact = json.load(f)
-
-    abi = artifact["abi"]
-    contract = w3.eth.contract(address=contract_address, abi=abi)
-
-    sender = w3.eth.accounts[0]
-
-    with open(CHAIN_FILE, "r") as f:
-        chain = json.load(f)
-
-    newly_anchored = 0
-    already_anchored = 0
-
-    for entry in chain:
-        window_id = entry["window_id"]
-
-        # Ask the blockchain itself whether this window exists, instead of
-        # trusting a local tracking file (which can go stale, e.g. if the
-        # Hardhat node or contract was ever redeployed and the file wasn't
-        # reset, or vice versa).
-        existing = contract.functions.getWindow(window_id).call()
-        exists_onchain = existing[4]
-
-        if exists_onchain:
-            already_anchored += 1
-            continue
-
-        window_hash_bytes = bytes.fromhex(entry["window_hash"])
-        previous_hash_bytes = bytes.fromhex(entry["previous_hash"])
-        num_lines = entry["num_lines"]
-
-        try:
-            tx_hash = contract.functions.anchorWindow(
-                window_id,
-                window_hash_bytes,
-                previous_hash_bytes,
-                num_lines,
-            ).transact({"from": sender})
-
-            receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
-
-            print(f"Window {window_id}: anchored on-chain (tx {receipt.transactionHash.hex()[:16]}...)")
-            newly_anchored += 1
-        except Exception as e:
-            print(f"Window {window_id}: FAILED to anchor — {e}")
-
-    print()
-    print(f"Done. {newly_anchored} window(s) newly anchored, {already_anchored} were already on-chain.")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
