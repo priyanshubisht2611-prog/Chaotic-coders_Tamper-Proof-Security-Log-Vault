@@ -1,125 +1,249 @@
 """
-Sentinel Vault — Dual Custody Framework
+Dual custody ("four-eyes") for destructive actions.
 
-Sensitive actions require approval from TWO different admins before they
-are executed. This prevents a single compromised admin from silently
-wiping evidence.
+A sensitive action only runs after TWO different admins agreed:
+  1. someone with operator role or higher requests it  -> status PENDING
+  2. a DIFFERENT admin approves it within APPROVAL_TTL_SECONDS
+     -> the registered handler runs immediately and its result is stored.
+An approval can also be rejected, or it expires. Every step is written to the
+hash-chained audit trail. Identities always come from the authenticated API
+key (the `principal` argument), never from the request body.
 
-Sensitive actions:
-  DELETE_LOGS, PURGE_WINDOWS, DISABLE_SECURITY, MODIFY_AUDIT,
-  CHANGE_API_KEYS, EXPORT_DATA
+Approval records live in config.PENDING_FILE (a JSON list; decided records are
+kept as history). Every read-modify-write holds the state_io lock, so two
+admins approving at the same moment cannot both win.
+
+Add a new action: write a handler(details) -> dict and add it to HANDLERS
+(and to the action list in docs/API.md).
 """
-import json
 import os
+import shutil
+import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
-PENDING_FILE = "pending_approvals.json"
+import api_auth
+import audit_trail
+import config
+import state_io
 
-SENSITIVE_ACTIONS = [
-    "DELETE_LOGS",
-    "PURGE_WINDOWS",
-    "DISABLE_SECURITY",
-    "MODIFY_AUDIT",
-    "CHANGE_API_KEYS",
-    "EXPORT_DATA",
-]
+PENDING, APPROVED, REJECTED, EXPIRED = "PENDING", "APPROVED", "REJECTED", "EXPIRED"
 
+class CustodyError(Exception):
+    """A request that cannot be honoured. status_code is the HTTP status to return."""
 
-def _load_pending():
-    if os.path.exists(PENDING_FILE):
-        with open(PENDING_FILE, "r") as f:
-            return json.load(f)
-    return []
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.status_code = status_code
 
 
-def _save_pending(pending):
-    with open(PENDING_FILE, "w") as f:
-        json.dump(pending, f, indent=2)
+# ---- action handlers --------------------------------------------------------------
+
+def _reset_demo(details):
+    """Archive the whole data folder and start fresh. Evidence is moved, never deleted."""
+    import live_demo   # imported here: live_demo is only needed when this runs
+    return live_demo.archive_and_reset()
 
 
-def is_sensitive(action):
-    """Check if action requires dual custody."""
-    return action.upper() in SENSITIVE_ACTIONS
+def _purge_archive(details):
+    """Delete archived snapshots older than `older_than_days` (default 30).
+    This is the only way evidence is ever deleted, hence dual custody."""
+    _check_purge_archive(details)
+    days = details.get("older_than_days", 30)
+    cutoff = time.time() - days * 86400
+    archive = config.ARCHIVE_DIR
+    purged = []
+    if os.path.isdir(archive):
+        for name in sorted(os.listdir(archive)):
+            path = os.path.join(archive, name)
+            if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path)
+                purged.append(name)
+    return {"purged": purged, "older_than_days": days}
 
 
-def request_approval(requester_id, action, details=None):
-    """Create an approval request. Returns the request object."""
-    if not is_sensitive(action):
-        return {"requires_approval": False, "message": "Not a sensitive action"}
+def _rotate_keys(details):
+    """Revoke principal `name`'s key (e.g. it leaked). The new key is NOT made
+    here: it would end up in the approver's HTTP response, giving the approver
+    a second identity and breaking the two-person rule. The key owner issues
+    the new key on the server console with manage_keys.py instead."""
+    name = details.get("name")
+    api_auth.revoke_key(name)
+    return {"name": name, "revoked": True,
+            "next_step": f"On the server run: python backend/manage_keys.py rotate {name}"}
 
-    approval_id = str(uuid.uuid4())[:8]
-    request_obj = {
-        "id": approval_id,
-        "requester": requester_id,
-        "action": action.upper(),
-        "details": details or {},
-        "status": "PENDING",
-        "created_at": datetime.utcnow().isoformat() + "Z",
+
+def _check_rotate_keys(details):
+    name = details.get("name")
+    if not any(p["name"] == name for p in api_auth.load_principals()):
+        raise CustodyError("rotate_keys needs details.name of an existing principal")
+
+
+def _check_purge_archive(details):
+    days = details.get("older_than_days", 30)
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+        raise CustodyError("purge_archive needs details.older_than_days as a whole number >= 1")
+
+
+HANDLERS = {
+    "reset_demo": _reset_demo,
+    "purge_archive": _purge_archive,
+    "rotate_keys": _rotate_keys,
+}
+# Optional checks run when the request is made, so bad details fail early.
+VALIDATORS = {
+    "purge_archive": _check_purge_archive,
+    "rotate_keys": _check_rotate_keys,
+}
+
+
+# ---- storage -------------------------------------------------------------------------
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _load():
+    data = state_io.read_json(config.PENDING_FILE, default=[])
+    return data if isinstance(data, list) else []
+
+
+def _effective_status(record, now):
+    """A PENDING record whose deadline has passed is EXPIRED."""
+    if record.get("status") == PENDING and _parse_iso(record["expires_at"]) <= now:
+        return EXPIRED
+    return record.get("status")
+
+
+def _public(record):
+    """The Approval shape of docs/API.md."""
+    keys = ("approval_id", "action", "details", "requested_by", "requested_at",
+            "expires_at", "status", "decided_by", "decided_at")
+    return {k: record.get(k) for k in keys}
+
+
+def _audit(principal, action, details, source_ip):
+    audit_trail.log_action(principal["name"], action, details,
+                           role=principal.get("role"), source_ip=source_ip)
+
+
+# ---- public API -------------------------------------------------------------------------
+
+def request_action(principal, action, details=None, source_ip=None):
+    """Create a PENDING approval requested by `principal`. Returns the Approval."""
+    if action not in HANDLERS:
+        raise CustodyError(f"Unknown action '{action}'. Allowed: {', '.join(sorted(HANDLERS))}")
+    details = details or {}
+    if not isinstance(details, dict):
+        raise CustodyError("details must be a JSON object")
+    if action in VALIDATORS:
+        VALIDATORS[action](details)
+
+    now = _now()
+    record = {
+        "approval_id": uuid.uuid4().hex,
+        "action": action,
+        "details": audit_trail.safe_details(details),
+        "requested_by": principal["name"],
+        "requested_at": _iso(now),
+        "expires_at": _iso(now + timedelta(seconds=config.APPROVAL_TTL_SECONDS)),
+        "status": PENDING,
+        "decided_by": None,
+        "decided_at": None,
     }
-
-    pending = _load_pending()
-    pending.append(request_obj)
-    _save_pending(pending)
-
-    return {
-        "requires_approval": True,
-        "approval_id": approval_id,
-        "status": "PENDING",
-        "message": f"Action '{action}' needs a second admin to approve.",
-    }
+    with state_io.locked(config.PENDING_FILE):
+        records = _load()
+        records.append(record)
+        state_io.write_json(config.PENDING_FILE, records)
+    _audit(principal, "ACTION_REQUESTED",
+           {"approval_id": record["approval_id"], "action": action, "details": record["details"]},
+           source_ip)
+    return _public(record)
 
 
-def approve_action(approval_id, approver_id):
-    """Second admin approves a pending action."""
-    pending = _load_pending()
-
-    target = None
-    for i, item in enumerate(pending):
-        if item["id"] == approval_id:
-            target = pending.pop(i)
-            break
-
-    if target is None:
-        return {"error": "Approval ID not found"}
-
-    if target["requester"] == approver_id:
-        pending.append(target)  # put it back
-        _save_pending(pending)
-        return {"error": "Cannot approve your own request — need a DIFFERENT admin"}
-
-    target["status"] = "APPROVED"
-    target["approver"] = approver_id
-    target["approved_at"] = datetime.utcnow().isoformat() + "Z"
-
-    _save_pending(pending)  # remove from pending list
-
-    return {
-        "status": "APPROVED",
-        "action": target["action"],
-        "requester": target["requester"],
-        "approver": approver_id,
-        "message": f"Action '{target['action']}' approved and executed.",
-    }
+def list_pending():
+    """PENDING approvals that have not expired, oldest first."""
+    now = _now()
+    return [_public(r) for r in _load() if _effective_status(r, now) == PENDING]
 
 
-def reject_action(approval_id, rejector_id):
-    """Reject a pending action."""
-    pending = _load_pending()
+def _decide(approval_id, principal, new_status, source_ip, reason=None):
+    """Move a PENDING approval to APPROVED or REJECTED under the lock and return it."""
+    now = _now()
+    with state_io.locked(config.PENDING_FILE):
+        records = _load()
+        record = next((r for r in records if r.get("approval_id") == approval_id), None)
+        if record is None:
+            raise CustodyError("Approval not found", 404)
+        status = _effective_status(record, now)
+        if status == EXPIRED and record["status"] == PENDING:
+            record["status"] = EXPIRED          # persist the expiry we just noticed
+            state_io.write_json(config.PENDING_FILE, records)
+            _audit(principal, "ACTION_EXPIRED", {"approval_id": approval_id,
+                                                 "action": record["action"]}, source_ip)
+            raise CustodyError("Approval has expired; request it again", 409)
+        if status != PENDING:
+            raise CustodyError(f"Approval is already {status}", 409)
+        if new_status == APPROVED and record["requested_by"] == principal["name"]:
+            raise CustodyError("You cannot approve your own request; "
+                               "a different admin must approve it", 409)
+        record["status"] = new_status
+        record["decided_by"] = principal["name"]
+        record["decided_at"] = _iso(now)
+        if reason:
+            record["reason"] = str(reason)[:500]
+        state_io.write_json(config.PENDING_FILE, records)
+    return record
 
-    for i, item in enumerate(pending):
-        if item["id"] == approval_id:
-            item["status"] = "REJECTED"
-            item["rejector"] = rejector_id
-            item["rejected_at"] = datetime.utcnow().isoformat() + "Z"
-            pending.pop(i)
-            _save_pending(pending)
-            return {"status": "REJECTED", "action": item["action"]}
 
-    return {"error": "Approval ID not found"}
+def _store_result(record, result):
+    """Save the handler result on the approval. Upserts, because reset_demo may
+    have archived the approvals file while running."""
+    with state_io.locked(config.PENDING_FILE):
+        records = _load()
+        for r in records:
+            if r.get("approval_id") == record["approval_id"]:
+                r["result"] = result
+                break
+        else:
+            records.append(dict(record, result=result))
+        state_io.write_json(config.PENDING_FILE, records)
 
 
-def get_pending():
-    """List all pending approvals."""
-    pending = _load_pending()
-    return [p for p in pending if p.get("status") == "PENDING"]
+def approve(approval_id, principal, source_ip=None):
+    """A second admin approves; the action runs now.
+    Returns (Approval, result). result["error"] is set if the handler failed."""
+    if not api_auth.has_role(principal, "admin"):
+        raise CustodyError("Only an admin can approve", 403)
+    record = _decide(approval_id, principal, APPROVED, source_ip)
+    _audit(principal, "ACTION_APPROVED",
+           {"approval_id": approval_id, "action": record["action"],
+            "requested_by": record["requested_by"]}, source_ip)
+    try:
+        result = HANDLERS[record["action"]](record.get("details") or {})
+        if not isinstance(result, dict):
+            result = {"value": result}
+        audit_action = "ACTION_EXECUTED"
+    except Exception as e:      # report the failure instead of hiding it
+        result = {"error": f"{type(e).__name__}: {e}"}
+        audit_action = "ACTION_FAILED"
+    _store_result(record, result)
+    _audit(principal, audit_action,
+           {"approval_id": approval_id, "action": record["action"], "result": result}, source_ip)
+    return _public(record), result
+
+
+def reject(approval_id, principal, reason=None, source_ip=None):
+    """An admin rejects a pending approval (the requester may withdraw their own)."""
+    record = _decide(approval_id, principal, REJECTED, source_ip, reason=reason)
+    _audit(principal, "ACTION_REJECTED",
+           {"approval_id": approval_id, "action": record["action"], "reason": reason}, source_ip)
+    return _public(record)
