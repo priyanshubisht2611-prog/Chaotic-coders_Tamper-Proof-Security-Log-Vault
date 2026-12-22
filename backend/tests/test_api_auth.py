@@ -1,5 +1,7 @@
 """Authentication, roles, CORS and the route table of docs/API.md."""
 import json
+import os
+import re
 
 import pytest
 
@@ -179,3 +181,30 @@ def test_rotate_key_invalidates_old_key(keys):
     new = api_auth.rotate_key("otto")
     assert api_auth.authenticate(keys["operator"]) is None
     assert api_auth.authenticate(new)["name"] == "otto"
+
+
+# ---- frontend <-> backend contract ------------------------------------------------------
+
+FRONTEND_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "frontend", "src")
+API_PATH_RE = re.compile(r"""['"`](/api/[A-Za-z0-9/_-]+)""")
+
+
+def _frontend_api_paths():
+    paths = set()
+    for root, _dirs, files in os.walk(FRONTEND_SRC):
+        for name in files:
+            if name.endswith((".ts", ".tsx", ".js", ".jsx")):
+                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
+                    paths.update(p.rstrip("/") for p in API_PATH_RE.findall(f.read()))
+    return paths
+
+
+@pytest.mark.skipif(not os.path.isdir(FRONTEND_SRC), reason="frontend/src not present")
+def test_every_api_path_the_frontend_calls_exists():
+    """Catches a frontend calling a route the backend renamed or never had."""
+    import dashboard_app
+    backend_paths = {rule.rule for rule in dashboard_app.app.url_map.iter_rules()}
+    called = _frontend_api_paths()
+    assert called, "no /api/ paths found in frontend/src (did the scan break?)"
+    assert sorted(called - backend_paths) == []
