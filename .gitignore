@@ -27,11 +27,21 @@ blockchain/cache/
 blockchain/typechain/
 blockchain/typechain-types/
 
-# Python Virtual Environments
+# Python virtual environments (backend/.venv is made by scripts/setup.sh)
 venv/
 .venv/
+venv*/
+.venv*/
 env/
 ENV/
+
+# Python tool caches and coverage
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage/
+*.egg-info/
 
 # Databases, Binaries & Local State Files
 *.db
@@ -64,7 +74,8 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Sentinel Vault runtime state (logs, chain, keys, deployments, archives)
+# Sentinel Vault runtime state (logs, chain, keys, deployments, archives,
+# and the dev stack's data/dev, data/dev-previous and data/logs)
 data/
 blockchain/contract_address.txt
 *.lock
