@@ -18,3 +18,19 @@
     font-family: 'Orbitron', sans-serif;
   }
 }
+
+/*
+ * Respect "reduce motion" for CSS animations (pulse, ping, bounce, smooth
+ * scrolling). framer-motion animations are handled by <MotionConfig
+ * reducedMotion="user"> in App.tsx.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

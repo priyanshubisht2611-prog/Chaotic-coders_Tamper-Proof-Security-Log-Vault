@@ -1,9 +1,41 @@
+/**
+ * useVaultStore.ts — the single client-side store.
+ *
+ * Rules that keep the dashboard honest:
+ *  - window data only ever comes from repository.getSnapshot() (the backend's
+ *    /api/status in live mode); actions re-read it instead of patching windows;
+ *  - in live mode nothing is deleted or reset from the browser: a reset is a
+ *    dual-custody request a second admin approves (docs/API.md);
+ *  - demo data is used only when no backend answers at all, and the UI says so;
+ *    a backend that answers with an error is shown as an error (fail closed),
+ *    never replaced by healthy-looking demo windows.
+ */
 import { create } from 'zustand';
-import { LogWindow } from '@/types/log';
-import { LogRepository } from '@/services/logRepository';
+import { ChainState, LogWindow, VaultSnapshot, WindowStatus, currentHash, STATUS_LABEL } from '@/types/log';
+import { LogRepository, ThreatReport } from '@/services/logRepository';
 import { defaultLogRepository } from '@/services/mockLogRepository';
-import { apiLogRepository, ApiLogRepository } from '@/services/apiLogRepository';
-import { fetchLlmStatus } from '@/services/apiClient';
+import { apiLogRepository } from '@/services/apiLogRepository';
+import {
+  ApiError,
+  Approval,
+  isBackendUnreachable,
+  approveAction,
+  fetchLlmStatus,
+  fetchPendingApprovals,
+  fetchSession,
+  rejectAction,
+  triggerCloudSync,
+} from '@/services/apiClient';
+import {
+  Role,
+  Session,
+  clearStoredApiKey,
+  getStoredApiKey,
+  hasRole,
+  isRole,
+  storeApiKey,
+} from '@/services/session';
+import { loadPreference, savePreference } from '@/services/preferences';
 
 const SESSION_STORAGE_KEY = 'vault_villain_played';
 
@@ -36,76 +68,93 @@ export interface VaultEvent {
   type: 'info' | 'warning' | 'error' | 'success';
 }
 
-export interface UserThreatScore {
-  user: string;
-  score: number;
-  level: 'LOW' | 'MEDIUM' | 'HIGH';
-  events: number;
-  top_event: string | null;
+export type StatusFilter = 'all' | WindowStatus;
+export type SimulationKind = 'tamper' | 'delete';
+
+const formatEventTime = (): string => new Date().toTimeString().split(' ')[0];
+
+const OFFLINE_CHAIN: ChainState = { connected: false, chainId: null, address: null, reason: null };
+
+/** Turn any thrown value into a sentence for a toast. */
+export function describeError(err: unknown, fallback = 'Request failed'): string {
+  if (err instanceof ApiError) {
+    if (err.status === 0) return 'Backend unreachable';
+    if (err.status === 401) return `Not signed in or key not accepted: ${err.message}`;
+    if (err.status === 403) return `Your role is not allowed to do this: ${err.message}`;
+    return err.message;
+  }
+  return err instanceof Error ? err.message : fallback;
 }
 
-export const BASELINE_USER_SCORES: UserThreatScore[] = [
-  { user: 'alice', score: 10, level: 'LOW', events: 1, top_event: 'AUTH_SUCCESS' },
-  { user: 'bob', score: 15, level: 'LOW', events: 1, top_event: 'FILE_ACCESS' },
-  { user: 'carol', score: 10, level: 'LOW', events: 1, top_event: 'AUTH_SUCCESS' },
-  { user: 'dave_admin', score: 20, level: 'LOW', events: 1, top_event: 'SESSION_START' },
-  { user: 'eva', score: 15, level: 'LOW', events: 1, top_event: 'FILE_ACCESS' },
-  { user: 'mallory', score: 5, level: 'LOW', events: 1, top_event: 'HEARTBEAT' },
-];
-
-export const ATTACK_COMPROMISED_USER_SCORES: UserThreatScore[] = [
-  { user: 'mallory', score: 120, level: 'HIGH', events: 5, top_event: 'PRIVILEGE_ESCALATION' },
-  { user: 'alice', score: 90, level: 'HIGH', events: 4, top_event: 'PERMISSION_CHANGE' },
-  { user: 'carol', score: 75, level: 'HIGH', events: 3, top_event: 'FILE_MODIFIED' },
-  { user: 'eva', score: 30, level: 'MEDIUM', events: 1, top_event: 'PERMISSION_CHANGE' },
-  { user: 'bob', score: 20, level: 'LOW', events: 1, top_event: 'AUTH_SUCCESS' },
-  { user: 'dave_admin', score: 20, level: 'LOW', events: 1, top_event: 'FILE_ACCESS' },
-];
-
-const formatEventTime = (): string => {
-  const now = new Date();
-  return now.toTimeString().split(' ')[0]; // HH:mm:ss
+const scrollToWindow = (id: number) => {
+  if (typeof document === 'undefined') return;
+  document.getElementById(`window-card-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 };
 
 export interface VaultState {
+  // ── Window data (from repository snapshots only) ──
   windows: LogWindow[];
+  windowSeconds: number | null;
+  chain: ChainState;
+  generatedAt: string | null;
+  emptyReason: string | null;
   loading: boolean;
+  /** True after the first fetch finished (success or error): stops refetch loops. */
+  hasLoaded: boolean;
   error: string | null;
+  repository: LogRepository;
+  dataMode: 'live' | 'demo';
+
   selectedId: number | null;
   hoveredId: number | null;
-  repository: LogRepository;
+
+  // ── Cinematic / simulation UI ──
   villainPlayed: boolean;
   heroVideoPlaying: boolean;
   isAttackOverlayOpen: boolean;
-  attackKind: 'tamper' | 'delete';
+  attackKind: SimulationKind;
   isModifying: boolean;
   glitchActive: boolean;
   cardGlitchId: number | null;
   toastMessage: string | null;
+  pendingSimulationAction: SimulationKind | null;
+  skipSimulationConfirm: boolean;
+  /** Live mode: the "request reset_demo" confirmation dialog is open. */
+  isResetConfirmOpen: boolean;
 
-  // Backend connectivity
+  // ── Backend ──
   isBackendConnected: boolean;
   llmAvailable: boolean;
+  llmModel: string | null;
   isSyncing: boolean;
 
-  // Verification & Events (Phase 4)
+  // ── Session (API key lives in sessionStorage, see services/session.ts) ──
+  session: Session | null;
+  isSignInOpen: boolean;
+
+  // ── Verification sweep & events ──
   events: VaultEvent[];
   isScanning: boolean;
-  scanningIndex: number | null; // 1 to 12
+  scanningIndex: number | null; // id of the window the beam is over
+  /** Delay per window during the visual sweep; tests set 0. */
+  scanStepMs: number;
 
-  // Filtering & Search
-  statusFilter: 'all' | 'intact' | 'tampered' | 'missing';
+  statusFilter: StatusFilter;
   windowSearchQuery: string;
 
-  // Insider Threat Behavioral Scoring
-  userScores: UserThreatScore[];
-  isUserScoresOpen: boolean;
-  setIsUserScoresOpen: (open: boolean) => void;
-  fetchUserScores: (isCompromised?: boolean) => Promise<void>;
+  // ── Threat detections (/api/user-scores) ──
+  threats: ThreatReport | null;
+  threatsError: string | null;
+  threatsLoading: boolean;
 
-  // Safeguard & Confirmation
-  pendingSimulationAction: 'tamper' | 'delete' | null;
-  skipSimulationConfirm: boolean;
+  // ── Dual-custody approvals ──
+  approvals: Approval[];
+  approvalsError: string | null;
+  approvalsLoading: boolean;
+
+  // ── Accessibility preferences ──
+  shortcutsEnabled: boolean;
+  soundEnabled: boolean;
 
   setSelectedId: (id: number | null) => void;
   setHoveredId: (id: number | null) => void;
@@ -117,523 +166,636 @@ export interface VaultState {
   setIsModifying: (modifying: boolean) => void;
   addEvent: (message: string, type?: VaultEvent['type']) => void;
   clearEvents: () => void;
-  setStatusFilter: (filter: 'all' | 'intact' | 'tampered' | 'missing') => void;
+  setStatusFilter: (filter: StatusFilter) => void;
   setWindowSearchQuery: (query: string) => void;
-  setPendingSimulationAction: (action: 'tamper' | 'delete' | null) => void;
+  setPendingSimulationAction: (action: SimulationKind | null) => void;
   setSkipSimulationConfirm: (skip: boolean) => void;
+  setShortcutsEnabled: (enabled: boolean) => void;
+  setSoundEnabled: (enabled: boolean) => void;
+  setSignInOpen: (open: boolean) => void;
+  setResetConfirmOpen: (open: boolean) => void;
 
-  triggerModification: (kind: 'tamper' | 'delete') => Promise<void>;
-  simulateDeletion: () => Promise<void>;
-  startVerification: () => Promise<void>;
+  applySnapshot: (snapshot: VaultSnapshot) => void;
   fetchWindows: () => Promise<void>;
-  tamperWindow: (id: number) => Promise<void>;
-  deleteWindow: (id: number) => Promise<void>;
-  verifyAll: () => Promise<void>;
-  reset: () => Promise<void>;
+  /** Entry point for "Simulate attack/deletion": checks role, may play the cinematic first. */
+  triggerModification: (kind: SimulationKind) => Promise<void>;
+  /** Does the actual simulation and refreshes from the repository. */
+  runSimulation: (kind: SimulationKind) => Promise<void>;
+  startVerification: () => Promise<void>;
+  /**
+   * Entry point for the Reset button and the R shortcut. Demo data resets at
+   * once; live mode first asks for confirmation, because the request is
+   * recorded on the server and, once approved, archives the data folder.
+   */
+  askResetDemo: () => Promise<void>;
+  /** Demo: resets at once. Live: files a reset_demo dual-custody request (no confirmation here). */
+  resetDemo: () => Promise<void>;
+  /** Shift+R: re-enable the cinematic and clear UI state (demo data is reset too). */
   fullReset: () => Promise<void>;
   cloudSync: () => Promise<void>;
+  fetchThreats: () => Promise<void>;
+  fetchApprovals: () => Promise<void>;
+  approve: (approvalId: string) => Promise<void>;
+  reject: (approvalId: string, reason: string) => Promise<void>;
+  signIn: (apiKey: string) => Promise<void>;
+  signOut: () => void;
+  restoreSession: () => Promise<void>;
   initBackendConnection: () => Promise<void>;
 }
 
-export const useVaultStore = create<VaultState>((set, get) => ({
-  windows: [],
-  loading: false,
-  error: null,
+/** UI state that goes back to defaults after a reset. */
+const CLEARED_UI = {
   selectedId: null,
   hoveredId: null,
-  repository: defaultLogRepository,
-  villainPlayed: getInitialVillainPlayed(),
-  heroVideoPlaying: false,
-  isAttackOverlayOpen: false,
-  attackKind: 'tamper',
   isModifying: false,
   glitchActive: false,
   cardGlitchId: null,
-  toastMessage: null,
-
-  isBackendConnected: false,
-  llmAvailable: false,
-  isSyncing: false,
-
-  events: [
-    {
-      id: 'init-1',
-      timestamp: formatEventTime(),
-      message: 'Cryptographic ledger initialized: 12 intervals anchored',
-      type: 'info',
-    },
-  ],
-  isScanning: false,
-  scanningIndex: null,
-
-  statusFilter: 'all',
+  isAttackOverlayOpen: false,
+  statusFilter: 'all' as StatusFilter,
   windowSearchQuery: '',
-  userScores: BASELINE_USER_SCORES,
-  isUserScoresOpen: true,
-  setIsUserScoresOpen: (open) => set({ isUserScoresOpen: open }),
-  pendingSimulationAction: null,
-  skipSimulationConfirm: false,
+};
 
-  setSelectedId: (id) => set({ selectedId: id }),
-  setHoveredId: (id) => set({ hoveredId: id }),
-  setRepository: (repo) => set({ repository: repo }),
-  setVillainPlayed: (played) => {
-    setStoredVillainPlayed(played);
-    set({ villainPlayed: played });
-  },
-  setHeroVideoPlaying: (playing) => set({ heroVideoPlaying: playing }),
-  setIsAttackOverlayOpen: (open) => set({ isAttackOverlayOpen: open }),
-  setToastMessage: (msg) => set({ toastMessage: msg }),
-  setIsModifying: (modifying) => set({ isModifying: modifying }),
-
-  setStatusFilter: (filter) => set({ statusFilter: filter }),
-  setWindowSearchQuery: (query) => set({ windowSearchQuery: query }),
-  setPendingSimulationAction: (action) => set({ pendingSimulationAction: action }),
-  setSkipSimulationConfirm: (skip) => set({ skipSimulationConfirm: skip }),
-
-  clearEvents: () => set({ events: [] }),
-
-  addEvent: (message: string, type = 'info') => {
-    const newEvent: VaultEvent = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: formatEventTime(),
-      message,
-      type,
-    };
-    set((state) => ({
-      events: [newEvent, ...state.events].slice(0, 50), // keep latest 50
-    }));
-  },
-
-  triggerModification: async (kind: 'tamper' | 'delete') => {
-    const { isModifying, isScanning, villainPlayed, tamperWindow, deleteWindow, setSelectedId, addEvent } = get();
-    // Safety rule: repeated clicks or scanning clicks are ignored
-    if (isModifying || isScanning) return;
-
-    if (!villainPlayed) {
-      // First modification: play villain cinematic
-      setStoredVillainPlayed(true);
-      addEvent('Intrusion alert: unauthorized modifier connected', 'warning');
-      set({
-        isModifying: true,
-        villainPlayed: true,
-        attackKind: kind,
-        isAttackOverlayOpen: true,
-        glitchActive: true,
-      });
-      setTimeout(() => set({ glitchActive: false }), 400);
+export const useVaultStore = create<VaultState>((set, get) => {
+  /**
+   * Live mode needs a signed-in principal with `role`. Returns false (and
+   * explains why, opening the sign-in dialog if nobody is signed in) when not.
+   * Demo data needs no sign-in.
+   */
+  const requireRole = (role: Role, what: string): boolean => {
+    const { dataMode, session } = get();
+    if (dataMode === 'demo' || hasRole(session, role)) return true;
+    if (!session) {
+      set({ isSignInOpen: true, toastMessage: `Sign in as ${role} or higher to ${what}.` });
     } else {
-      // Subsequent call: no video. Immediate 0.4s red glitch and toast
-      set({ isModifying: true, glitchActive: true, cardGlitchId: 7, attackKind: kind });
+      set({ toastMessage: `${session.principal} is ${session.role}; ${what} needs ${role}.` });
+    }
+    return false;
+  };
+
+  return {
+    windows: [],
+    windowSeconds: null,
+    chain: OFFLINE_CHAIN,
+    generatedAt: null,
+    emptyReason: null,
+    loading: false,
+    hasLoaded: false,
+    error: null,
+    repository: defaultLogRepository,
+    dataMode: defaultLogRepository.mode,
+    selectedId: null,
+    hoveredId: null,
+
+    villainPlayed: getInitialVillainPlayed(),
+    heroVideoPlaying: false,
+    isAttackOverlayOpen: false,
+    attackKind: 'tamper',
+    isModifying: false,
+    glitchActive: false,
+    cardGlitchId: null,
+    toastMessage: null,
+    pendingSimulationAction: null,
+    skipSimulationConfirm: false,
+    isResetConfirmOpen: false,
+
+    isBackendConnected: false,
+    llmAvailable: false,
+    llmModel: null,
+    isSyncing: false,
+
+    session: null,
+    isSignInOpen: false,
+
+    events: [],
+    isScanning: false,
+    scanningIndex: null,
+    scanStepMs: 170,
+
+    statusFilter: 'all',
+    windowSearchQuery: '',
+
+    threats: null,
+    threatsError: null,
+    threatsLoading: false,
+
+    approvals: [],
+    approvalsError: null,
+    approvalsLoading: false,
+
+    shortcutsEnabled: loadPreference('shortcutsEnabled'),
+    soundEnabled: loadPreference('soundEnabled'),
+
+    setSelectedId: (id) => set({ selectedId: id }),
+    setHoveredId: (id) => set({ hoveredId: id }),
+    setRepository: (repo) => set({ repository: repo, dataMode: repo.mode }),
+    setVillainPlayed: (played) => {
+      setStoredVillainPlayed(played);
+      set({ villainPlayed: played });
+    },
+    setHeroVideoPlaying: (playing) => set({ heroVideoPlaying: playing }),
+    setIsAttackOverlayOpen: (open) => set({ isAttackOverlayOpen: open }),
+    setToastMessage: (msg) => set({ toastMessage: msg }),
+    setIsModifying: (modifying) => set({ isModifying: modifying }),
+    setStatusFilter: (filter) => set({ statusFilter: filter }),
+    setWindowSearchQuery: (query) => set({ windowSearchQuery: query }),
+    setPendingSimulationAction: (action) => set({ pendingSimulationAction: action }),
+    setSkipSimulationConfirm: (skip) => set({ skipSimulationConfirm: skip }),
+    setShortcutsEnabled: (enabled) => {
+      savePreference('shortcutsEnabled', enabled);
+      set({ shortcutsEnabled: enabled });
+    },
+    setSoundEnabled: (enabled) => {
+      savePreference('soundEnabled', enabled);
+      set({ soundEnabled: enabled });
+    },
+    setSignInOpen: (open) => set({ isSignInOpen: open }),
+    setResetConfirmOpen: (open) => set({ isResetConfirmOpen: open }),
+
+    clearEvents: () => set({ events: [] }),
+
+    addEvent: (message, type = 'info') => {
+      const newEvent: VaultEvent = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: formatEventTime(),
+        message,
+        type,
+      };
+      set((state) => ({ events: [newEvent, ...state.events].slice(0, 50) }));
+    },
+
+    applySnapshot: (snapshot) => {
+      // Remember when this dashboard first saw each problem; the backend does not report it.
+      const previous = new Map(get().windows.map((w) => [w.id, w]));
+      const now = new Date().toISOString();
+      const windows = snapshot.windows.map((w) => {
+        if (w.status !== 'tampered' && w.status !== 'missing') return w;
+        const before = previous.get(w.id);
+        const seenBefore = before && before.status === w.status ? before.detectedAt : undefined;
+        return { ...w, detectedAt: w.detectedAt ?? seenBefore ?? now };
+      });
+      set({
+        windows,
+        windowSeconds: snapshot.windowSeconds,
+        chain: snapshot.chain,
+        generatedAt: snapshot.generatedAt,
+        emptyReason: snapshot.emptyReason,
+      });
+    },
+
+    fetchWindows: async () => {
+      set({ loading: true, error: null });
+      try {
+        const snapshot = await get().repository.getSnapshot();
+        get().applySnapshot(snapshot);
+        set({ loading: false, hasLoaded: true });
+      } catch (err) {
+        set({ error: describeError(err, 'Failed to load windows'), loading: false, hasLoaded: true });
+      }
+    },
+
+    triggerModification: async (kind) => {
+      const { isModifying, isScanning, villainPlayed, repository } = get();
+      if (isModifying || isScanning) return;
+      if (kind === 'delete' && !repository.simulateDeletion) {
+        set({ toastMessage: 'Deletion simulation exists only for demo data; the live vault never deletes from the browser.' });
+        return;
+      }
+      if (!requireRole('operator', 'run attack simulations')) return;
+
+      if (!villainPlayed) {
+        // First run: the cinematic plays, and AttackOverlay calls runSimulation when it ends.
+        setStoredVillainPlayed(true);
+        get().addEvent('Intrusion alert: unauthorized modifier connected', 'warning');
+        set({
+          isModifying: true,
+          villainPlayed: true,
+          attackKind: kind,
+          isAttackOverlayOpen: true,
+          glitchActive: true,
+        });
+        setTimeout(() => set({ glitchActive: false }), 400);
+        return;
+      }
+      set({ isModifying: true });
+      await get().runSimulation(kind);
+    },
+
+    runSimulation: async (kind) => {
+      const state = get();
+      const { repository, addEvent } = state;
+      const target = kind === 'tamper' ? selectSimulationTarget(state) : selectDeletionTarget(state);
+      set({ isModifying: true, glitchActive: true, cardGlitchId: target ?? null, attackKind: kind });
 
       try {
+        let affectedId: number;
+        let message: string;
         if (kind === 'tamper') {
-          await tamperWindow(7);
-          addEvent('Window 7 hash mismatch detected', 'error');
+          const result = await repository.simulateAttack(target ?? undefined);
+          affectedId = result.windowId;
+          const line = result.lineIndex === null ? 'one log line' : `log line ${result.lineIndex}`;
+          message = `Window ${affectedId} tampered: ${line} changed. Status re-read from ${
+            repository.mode === 'live' ? 'the server' : 'demo data'
+          }.`;
         } else {
-          await deleteWindow(7);
-          addEvent('Window 7 record missing', 'warning');
-        }
-        setSelectedId(7);
-
-        if (typeof document !== 'undefined') {
-          const card7 = document.getElementById('window-card-7');
-          if (card7) {
-            card7.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          if (!repository.simulateDeletion || typeof target !== 'number') {
+            throw new Error('No anchored window is available to remove');
           }
+          await repository.simulateDeletion(target);
+          affectedId = target;
+          message = `Window ${affectedId} local record removed (demo data). It now shows as missing.`;
         }
 
-        const win7 = get().windows.find((w) => w.id === 7);
-        const time = win7?.anchoredAt
-          ? new Date(win7.anchoredAt).toLocaleTimeString()
-          : new Date().toLocaleTimeString();
-
-        const message =
-          kind === 'tamper'
-            ? `Window tampered. Original hash recorded at ${time}.`
-            : 'Window deleted. Record marked as missing.';
-
-        set({ toastMessage: message });
+        await get().fetchWindows();
+        // fetchWindows never throws; a failed re-read only shows up in `error`.
+        const rereadError = get().error;
+        if (rereadError) {
+          message =
+            `Attack sent: window ${affectedId} was changed on the server, but its status could ` +
+            `not be re-read (${rereadError}). The grid may be out of date: press Retry.`;
+        }
+        set({ selectedId: affectedId, cardGlitchId: affectedId, toastMessage: message });
+        addEvent(message, rereadError ? 'warning' : kind === 'tamper' ? 'error' : 'warning');
+        scrollToWindow(affectedId);
+        void get().fetchThreats();
+      } catch (err) {
+        let msg = describeError(err, 'Simulation failed');
+        if (err instanceof ApiError && err.status === 404) {
+          msg = 'Attack simulation is disabled on this backend (it needs SENTINEL_DEMO_MODE=1).';
+        }
+        set({ toastMessage: msg });
+        addEvent(`Simulation failed: ${msg}`, 'error');
       } finally {
         set({ isModifying: false });
-        setTimeout(() => {
-          set({ glitchActive: false, cardGlitchId: null });
-        }, 400);
+        setTimeout(() => set({ glitchActive: false, cardGlitchId: null }), 400);
       }
-    }
-  },
+    },
 
-  simulateDeletion: async () => {
-    const { isModifying, isScanning, windows, deleteWindow, setSelectedId, addEvent } = get();
-    if (isModifying || isScanning) return;
+    startVerification: async () => {
+      const { isScanning, isModifying, addEvent, scanStepMs } = get();
+      if (isScanning || isModifying) return;
 
-    // Set a random intact window to "missing" with a red glitch on that card only (no villain video)
-    const intactWindows = windows.filter((w) => w.status === 'intact');
-    if (intactWindows.length === 0) {
-      set({ toastMessage: 'No intact windows available to delete' });
-      return;
-    }
+      const ids = [...get().windows].sort((a, b) => a.id - b.id).map((w) => w.id);
+      set({ isScanning: true, scanningIndex: ids[0] ?? null });
+      addEvent('Verification started: re-reading window status', 'info');
 
-    const randomWindow = intactWindows[Math.floor(Math.random() * intactWindows.length)];
-    const targetId = randomWindow.id;
+      // Purely visual sweep, capped at about 2 s however many windows there are.
+      const step = ids.length > 0 ? Math.min(scanStepMs, 2000 / ids.length) : 0;
+      for (const id of ids) {
+        set({ scanningIndex: id });
+        if (step > 0) await new Promise((resolve) => setTimeout(resolve, step));
+      }
 
-    set({ isModifying: true, glitchActive: true, cardGlitchId: targetId });
-
-    try {
-      await deleteWindow(targetId);
-      setSelectedId(targetId);
-      addEvent(`Window ${targetId} record deleted / missing`, 'warning');
-
-      if (typeof document !== 'undefined') {
-        const cardEl = document.getElementById(`window-card-${targetId}`);
-        if (cardEl) {
-          cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      try {
+        await get().fetchWindows();
+        const { windows, error } = get();
+        if (error) {
+          set({ toastMessage: `Verification failed: ${error}` });
+          return;
         }
+        const count = (s: WindowStatus) => windows.filter((w) => w.status === s).length;
+        windows.forEach((w) => {
+          if (w.status === 'tampered') addEvent(`Window ${w.id} hash mismatch: ${w.reason ?? ''}`, 'error');
+          else if (w.status === 'missing') addEvent(`Window ${w.id} record missing: ${w.reason ?? ''}`, 'warning');
+        });
+        const summary =
+          `Scan complete: ${count('tampered')} tampered, ${count('missing')} missing, ` +
+          `${count('intact')} intact, ${count('pending_anchor')} pending anchor`;
+        addEvent(summary, count('tampered') + count('missing') > 0 ? 'warning' : 'success');
+        set({ toastMessage: summary });
+      } finally {
+        set({ isScanning: false, scanningIndex: null });
       }
+    },
 
-      set({ toastMessage: `Window ${targetId} deleted. Record marked as missing.` });
-    } finally {
-      set({ isModifying: false });
-      setTimeout(() => {
-        set({ glitchActive: false, cardGlitchId: null });
-      }, 400);
-    }
-  },
+    askResetDemo: async () => {
+      const { repository, isModifying, isScanning } = get();
+      if (isModifying || isScanning) return;
+      if (repository.mode === 'demo') {
+        await get().resetDemo();
+        return;
+      }
+      // Check the role first so nobody confirms a request the backend will refuse.
+      if (!requireRole('operator', 'request a reset')) return;
+      set({ isResetConfirmOpen: true });
+    },
 
-  startVerification: async () => {
-    const { isScanning, isModifying, repository, addEvent } = get();
-    if (isScanning || isModifying) return;
-
-    set({ isScanning: true, scanningIndex: 1 });
-    addEvent('Verification started: ledger ScanBeam active', 'info');
-
-    // Sweep across 12 windows over ~2 seconds (170ms per window = ~2040ms)
-    for (let i = 1; i <= 12; i++) {
-      set({ scanningIndex: i });
-      await new Promise((resolve) => setTimeout(resolve, 170));
-    }
-
-    try {
-      const verified = await repository.verifyAll();
-      const detectedNow = new Date().toISOString();
-
-      // Ensure detectedAt is populated for any tampered or missing windows
-      const updatedWindows = verified.map((w) => {
-        if (w.status !== 'intact' && !w.detectedAt) {
-          return { ...w, detectedAt: detectedNow };
+    resetDemo: async () => {
+      const { repository, addEvent, isModifying, isScanning } = get();
+      if (isModifying || isScanning) return;
+      if (!requireRole('operator', 'request a reset')) return;
+      try {
+        const result = await repository.resetDemo();
+        if (result.kind === 'approval_requested') {
+          const msg =
+            `Reset requested (approval ${result.approval.approval_id}). ` +
+            'A different admin must approve it in the Approvals panel.';
+          addEvent(msg, 'info');
+          set({ toastMessage: msg });
+          await get().fetchApprovals();
+          return;
         }
-        return w;
-      });
-
-      set({ windows: updatedWindows });
-
-      const intactCount = updatedWindows.filter((w) => w.status === 'intact').length;
-      const tamperedCount = updatedWindows.filter((w) => w.status === 'tampered').length;
-      const missingCount = updatedWindows.filter((w) => w.status === 'missing').length;
-
-      // Log specific detected issues
-      updatedWindows.forEach((w) => {
-        if (w.status === 'tampered') {
-          addEvent(`Window ${w.id} hash mismatch detected`, 'error');
-        } else if (w.status === 'missing') {
-          addEvent(`Window ${w.id} record missing`, 'warning');
-        }
-      });
-
-      const summary = `Scan complete: ${tamperedCount} tampered, ${missingCount} missing, ${intactCount} intact`;
-      addEvent(summary, tamperedCount > 0 || missingCount > 0 ? 'warning' : 'success');
-      set({ toastMessage: summary });
-    } finally {
-      set({ isScanning: false, scanningIndex: null });
-    }
-  },
-
-  fetchWindows: async () => {
-    set({ loading: true, error: null });
-    try {
-      const windows = await get().repository.getWindows();
-      set({ windows, loading: false });
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to fetch', loading: false });
-    }
-  },
-
-  tamperWindow: async (id: number) => {
-    set({ loading: true, error: null });
-    try {
-      const tampered = await get().repository.tamperWindow(id);
-      set((state) => ({
-        windows: state.windows.map((w) => (w.id === id ? tampered : w)),
-        loading: false,
-      }));
-      // Dynamically update threat scoring to reflect active intrusion
-      await get().fetchUserScores(true);
-      // Dispatch breach push notification via backend
-      if (get().isBackendConnected) {
-        fetch('/api/breach-alert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ window_id: id, kind: 'tamper' }),
-        }).catch(() => {});
+        set({ windows: [] }); // demo reset: forget "first seen" times too
+        get().applySnapshot(result.snapshot);
+        addEvent('Demo data reset: all sample windows restored', 'info');
+        set({ ...CLEARED_UI, toastMessage: null });
+        void get().fetchThreats();
+      } catch (err) {
+        const msg = describeError(err, 'Reset failed');
+        addEvent(`Reset failed: ${msg}`, 'error');
+        set({ toastMessage: msg });
       }
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to tamper', loading: false });
-    }
-  },
+    },
 
-  deleteWindow: async (id: number) => {
-    set({ loading: true, error: null });
-    try {
-      await get().repository.deleteWindow(id);
-      set((state) => ({
-        windows: state.windows.map((w) =>
-          w.id === id
-            ? { ...w, status: 'missing', detectedAt: w.detectedAt || new Date().toISOString() }
-            : w,
-        ),
-        loading: false,
-      }));
-      // Dynamically update threat scoring to reflect active anomaly
-      await get().fetchUserScores(true);
-      // Dispatch breach push notification via backend
-      if (get().isBackendConnected) {
-        fetch('/api/breach-alert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ window_id: id, kind: 'delete' }),
-        }).catch(() => {});
-      }
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to delete', loading: false });
-    }
-  },
-
-  verifyAll: async () => {
-    set({ loading: true, error: null });
-    try {
-      const windows = await get().repository.verifyAll();
-      set({ windows, loading: false });
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to verify', loading: false });
-    }
-  },
-
-  reset: async () => {
-    // Reset Demo restores all windows to intact, clears selection and toasts, does NOT clear villainPlayed
-    set({ loading: true, error: null });
-    try {
-      const windows = await get().repository.reset();
-      get().addEvent('Demo reset: all windows restored to intact', 'info');
-      set({
-        windows,
-        userScores: BASELINE_USER_SCORES,
-        loading: false,
-        selectedId: null,
-        hoveredId: null,
-        isModifying: false,
-        glitchActive: false,
-        cardGlitchId: null,
-        isAttackOverlayOpen: false,
-        toastMessage: null,
-        statusFilter: 'all',
-        windowSearchQuery: '',
-      });
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to reset', loading: false });
-    }
-  },
-
-  fullReset: async () => {
-    // Shift+R Full Reset: resets everything and clears villainPlayed
-    set({ loading: true, error: null });
-    try {
-      const windows = await get().repository.reset();
+    fullReset: async () => {
       setStoredVillainPlayed(false);
-      get().addEvent('Full Reset complete: cinematic sequence re-enabled', 'info');
-      set({
-        windows,
-        userScores: BASELINE_USER_SCORES,
-        loading: false,
-        selectedId: null,
-        hoveredId: null,
-        villainPlayed: false,
-        isModifying: false,
-        glitchActive: false,
-        cardGlitchId: null,
-        isAttackOverlayOpen: false,
-        toastMessage: 'Full Reset complete. Villain cinematic sequence re-enabled.',
-        statusFilter: 'all',
-        windowSearchQuery: '',
-      });
-    } catch (err) {
-      set({ error: err instanceof Error ? err.message : 'Failed to reset', loading: false });
-    }
-  },
-
-  cloudSync: async () => {
-    const { isSyncing, isBackendConnected, addEvent, setToastMessage } = get();
-    if (isSyncing || !isBackendConnected) {
-      setToastMessage(
-        isBackendConnected
-          ? 'Cloud sync already in progress'
-          : 'Backend offline — cloud sync unavailable',
-      );
-      return;
-    }
-    set({ isSyncing: true });
-    addEvent('Cloud sync initiated…', 'info');
-    try {
-      const result = await (apiLogRepository as ApiLogRepository).cloudSync();
-      addEvent(`Cloud sync complete: ${result.synced_count} window(s) backed up`, 'success');
-      setToastMessage(result.message);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Cloud sync failed';
-      addEvent(msg, 'error');
-      setToastMessage(msg);
-    } finally {
-      set({ isSyncing: false });
-    }
-  },
-
-  fetchUserScores: async (isCompromised?: boolean) => {
-    const hasBreach = isCompromised || get().windows.some((w) => w.status !== 'intact');
-    if (!hasBreach) {
-      set({ userScores: BASELINE_USER_SCORES });
-      return;
-    }
-
-    try {
-      const { fetchUserScores: apiFetchUserScores } = await import('@/services/apiClient');
-      const raw = await apiFetchUserScores();
-      const mapped: UserThreatScore[] = Object.entries(raw).map(([user, data]) => {
-        const d = data as any;
-        const score = typeof d === 'object' && d !== null ? Number(d.score) || 0 : Number(d) || 0;
-        let level: 'LOW' | 'MEDIUM' | 'HIGH' = 'LOW';
-        if (typeof d === 'object' && d !== null && d.level) {
-          level = d.level;
-        } else if (score >= 50) {
-          level = 'HIGH';
-        } else if (score >= 25) {
-          level = 'MEDIUM';
+      set({ ...CLEARED_UI, villainPlayed: false });
+      if (get().repository.mode === 'demo') {
+        const result = await get().repository.resetDemo();
+        if (result.kind === 'reset') {
+          set({ windows: [] });
+          get().applySnapshot(result.snapshot);
         }
-        return {
-          user,
-          score,
-          level,
-          events: typeof d === 'object' && d !== null ? Number(d.events) || 1 : 1,
-          top_event: typeof d === 'object' && d !== null && d.top_event ? d.top_event : 'SUSPICIOUS_ACTIVITY',
-        };
+      }
+      get().addEvent('Full reset: cinematic sequence re-enabled', 'info');
+      set({ toastMessage: 'Full reset complete. Attack cinematic re-enabled.' });
+    },
+
+    cloudSync: async () => {
+      const { isSyncing, isBackendConnected, addEvent } = get();
+      if (!isBackendConnected) {
+        set({ toastMessage: 'Backend offline: cloud sync unavailable' });
+        return;
+      }
+      if (isSyncing) return;
+      if (!requireRole('operator', 'run a cloud sync')) return;
+      set({ isSyncing: true });
+      addEvent('Cloud sync started', 'info');
+      try {
+        const r = await triggerCloudSync();
+        const msg = `Cloud sync: ${r.synced} uploaded, ${r.skipped} skipped, ${r.failed} failed`;
+        addEvent(msg, r.failed > 0 ? 'warning' : 'success');
+        set({ toastMessage: r.message || msg });
+      } catch (err) {
+        const msg = describeError(err, 'Cloud sync failed');
+        addEvent(msg, 'error');
+        set({ toastMessage: msg });
+      } finally {
+        set({ isSyncing: false });
+      }
+    },
+
+    fetchThreats: async () => {
+      const { repository, session } = get();
+      if (repository.mode === 'live' && !session) {
+        set({ threats: null, threatsError: 'Sign in to view threat detections.', threatsLoading: false });
+        return;
+      }
+      set({ threatsLoading: true });
+      try {
+        const threats = await repository.getThreats();
+        threats.scores.sort((a, b) => b.score - a.score);
+        set({ threats, threatsError: null, threatsLoading: false });
+      } catch (err) {
+        set({ threats: null, threatsError: describeError(err, 'Detections unavailable'), threatsLoading: false });
+      }
+    },
+
+    fetchApprovals: async () => {
+      const { repository, session } = get();
+      if (repository.mode !== 'live' || !session) {
+        set({ approvals: [], approvalsError: null, approvalsLoading: false });
+        return;
+      }
+      set({ approvalsLoading: true });
+      try {
+        const res = await fetchPendingApprovals();
+        set({ approvals: res.pending ?? [], approvalsError: null, approvalsLoading: false });
+      } catch (err) {
+        set({ approvalsError: describeError(err, 'Approvals unavailable'), approvalsLoading: false });
+      }
+    },
+
+    approve: async (approvalId) => {
+      const { addEvent } = get();
+      if (!requireRole('admin', 'approve requests')) return;
+      try {
+        const res = await approveAction(approvalId);
+        const msg = `Approved ${res.approval.action} (${approvalId}); the backend executed it.`;
+        addEvent(msg, 'success');
+        set({ toastMessage: msg });
+        if (res.approval.action === 'reset_demo') {
+          set({ ...CLEARED_UI, windows: [] });
+          await get().fetchWindows();
+        }
+      } catch (err) {
+        const msg = describeError(err, 'Approval failed');
+        addEvent(`Approval failed: ${msg}`, 'error');
+        set({ toastMessage: msg });
+      }
+      await get().fetchApprovals();
+    },
+
+    reject: async (approvalId, reason) => {
+      const { addEvent } = get();
+      if (!requireRole('admin', 'reject requests')) return;
+      try {
+        const res = await rejectAction(approvalId, reason);
+        const msg = `Rejected ${res.approval.action} (${approvalId}).`;
+        addEvent(msg, 'info');
+        set({ toastMessage: msg });
+      } catch (err) {
+        const msg = describeError(err, 'Reject failed');
+        addEvent(`Reject failed: ${msg}`, 'error');
+        set({ toastMessage: msg });
+      }
+      await get().fetchApprovals();
+    },
+
+    signIn: async (apiKey) => {
+      const key = apiKey.trim();
+      if (!key) throw new Error('Enter an API key');
+      let res: Awaited<ReturnType<typeof fetchSession>>;
+      try {
+        res = await fetchSession(key);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) throw new Error('That API key was not accepted.');
+        throw new Error(describeError(err, 'Sign-in failed'));
+      }
+      if (!res.principal || !isRole(res.role)) throw new Error('Unexpected /api/session response');
+      storeApiKey(key);
+      set({ session: { principal: res.principal, role: res.role }, isSignInOpen: false });
+      get().addEvent(`Signed in as ${res.principal} (${res.role})`, 'success');
+      await Promise.all([get().fetchThreats(), get().fetchApprovals()]);
+    },
+
+    signOut: () => {
+      clearStoredApiKey();
+      const who = get().session?.principal;
+      set({ session: null, approvals: [], approvalsError: null });
+      if (who) get().addEvent(`Signed out (${who})`, 'info');
+      void get().fetchThreats();
+    },
+
+    restoreSession: async () => {
+      if (!getStoredApiKey()) return;
+      try {
+        const res = await fetchSession();
+        if (res.principal && isRole(res.role)) {
+          set({ session: { principal: res.principal, role: res.role } });
+          return;
+        }
+      } catch (err) {
+        if (!(err instanceof ApiError) || (err.status !== 401 && err.status !== 403)) return;
+      }
+      clearStoredApiKey(); // the stored key is no longer valid
+      set({ session: null });
+    },
+
+    initBackendConnection: async () => {
+      const { addEvent } = get();
+      let snapshot: VaultSnapshot | null = null;
+      let statusError: string | null = null;
+      try {
+        snapshot = await apiLogRepository.getSnapshot();
+      } catch (err) {
+        if (isBackendUnreachable(err)) {
+          set({ repository: defaultLogRepository, dataMode: 'demo', isBackendConnected: false });
+          addEvent(`Backend unreachable (${describeError(err)}): showing DEMO data`, 'warning');
+          await get().fetchWindows();
+          await get().fetchThreats();
+          return;
+        }
+        // The backend answered, but with an error (500, 401, unknown status...).
+        // Fail closed: stay live and show the error, never swap in demo windows.
+        statusError = describeError(err, 'Failed to load windows');
+      }
+
+      set({
+        repository: apiLogRepository,
+        dataMode: 'live',
+        isBackendConnected: true,
+        windows: [],
+        chain: OFFLINE_CHAIN,
+        generatedAt: null,
+        emptyReason: null,
+        loading: false,
+        hasLoaded: true,
+        error: statusError,
       });
-      mapped.sort((a, b) => b.score - a.score);
-      set({ userScores: mapped.length > 0 ? mapped : ATTACK_COMPROMISED_USER_SCORES });
-    } catch {
-      set({ userScores: ATTACK_COMPROMISED_USER_SCORES });
-    }
-  },
+      if (snapshot) {
+        get().applySnapshot(snapshot);
+        addEvent(
+          `Live backend connected: ${snapshot.windows.length} window(s), chain ${
+            snapshot.chain.connected ? `connected (id ${snapshot.chain.chainId ?? '?'})` : 'offline'
+          }`,
+          'success',
+        );
+      } else {
+        addEvent(`Backend answered but window status failed: ${statusError}`, 'error');
+      }
 
-  initBackendConnection: async () => {
-    /**
-     * Probe the Flask backend. If reachable:
-     *  - swap repository to the real ApiLogRepository
-     *  - check LLM availability
-     *  - fetch real window data
-     *  - fetch real user behavior scores
-     *  - set isBackendConnected = true
-     *
-     * If not reachable, silently keep the mock repository.
-     */
-    try {
-      // Quick probe — will throw on network error or non-200
-      const { fetchStatus } = await import('@/services/apiClient');
-      await fetchStatus();
-
-      // Backend is up — switch to real repository
-      set({ repository: apiLogRepository, isBackendConnected: true });
-      get().addEvent('Flask backend connected — live data active', 'success');
-
-      // Check LLM
       try {
         const llm = await fetchLlmStatus();
-        set({ llmAvailable: llm.available });
-        if (llm.available) {
-          get().addEvent(`Local AI online: ${llm.model ?? 'unknown model'}`, 'info');
-        }
+        set({ llmAvailable: Boolean(llm.available), llmModel: llm.model ?? null });
       } catch {
-        set({ llmAvailable: false });
+        set({ llmAvailable: false, llmModel: null });
       }
 
-      // Fetch live windows & user behavior threat scores
-      await get().fetchWindows();
-      await get().fetchUserScores();
-    } catch {
-      // Backend offline — stay with mock
-      set({ isBackendConnected: false });
-      get().addEvent('Backend offline — running in demo/mock mode', 'warning');
-      // Still load mock windows so UI isn't empty
-      if (get().windows.length === 0) {
-        await get().fetchWindows();
-      }
-    }
-  },
-}));
+      await get().restoreSession();
+      await Promise.all([get().fetchThreats(), get().fetchApprovals()]);
+    },
+  };
+});
 
-export const selectIntactCount = (state: VaultState): number =>
-  state.windows.filter((w) => w.status === 'intact').length;
+// ─── Selectors ─────────────────────────────────────────────────────────────────
 
-export const selectTamperedCount = (state: VaultState): number =>
-  state.windows.filter((w) => w.status === 'tampered').length;
+export const selectCount = (status: WindowStatus) => (state: VaultState): number =>
+  state.windows.filter((w) => w.status === status).length;
 
-export const selectMissingCount = (state: VaultState): number =>
-  state.windows.filter((w) => w.status === 'missing').length;
+export const selectIntactCount = selectCount('intact');
+export const selectTamperedCount = selectCount('tampered');
+export const selectMissingCount = selectCount('missing');
+export const selectPendingCount = selectCount('pending_anchor');
+
+/**
+ * Which window "Simulate attack" targets: the selected window if it can still
+ * be tampered, otherwise undefined so the backend picks the newest INTACT one.
+ */
+export function selectSimulationTarget(state: Pick<VaultState, 'windows' | 'selectedId'>): number | undefined {
+  const selected = state.windows.find((w) => w.id === state.selectedId);
+  if (selected && (selected.status === 'intact' || selected.status === 'pending_anchor')) {
+    return selected.id;
+  }
+  return undefined;
+}
+
+/** Demo deletion target: the selected anchored window, else the newest intact anchored one. */
+export function selectDeletionTarget(state: Pick<VaultState, 'windows' | 'selectedId'>): number | null {
+  const canRemove = (w: LogWindow) => w.anchored && w.status !== 'missing';
+  const selected = state.windows.find((w) => w.id === state.selectedId);
+  if (selected && canRemove(selected)) return selected.id;
+  const candidates = state.windows.filter((w) => canRemove(w) && w.status === 'intact');
+  return candidates.length ? candidates[candidates.length - 1].id : null;
+}
 
 export const selectFilteredWindows = (state: VaultState): LogWindow[] => {
   const { windows, statusFilter, windowSearchQuery } = state;
-  let result = [...windows];
-
-  if (statusFilter !== 'all') {
-    result = result.filter((w) => w.status === statusFilter);
-  }
+  let result = statusFilter === 'all' ? [...windows] : windows.filter((w) => w.status === statusFilter);
 
   const query = windowSearchQuery.trim().toLowerCase();
   if (query) {
     result = result.filter((w) => {
-      const idMatch = w.id.toString() === query || `window ${w.id}`.includes(query) || `#${w.id}`.includes(query);
-      const hashMatch = w.hash.toLowerCase().includes(query);
-      const statusMatch = w.status.toLowerCase().includes(query);
-      const timeMatch = `${w.start} ${w.end}`.toLowerCase().includes(query);
+      const idMatch = w.id.toString() === query || `window ${w.id}`.includes(query) || `#${w.id}` === query;
+      const hashes = [w.sealedHash, w.recomputedHash, w.anchoredHash, currentHash(w)];
+      const hashMatch = hashes.some((h) => h?.toLowerCase().includes(query));
+      const statusMatch = STATUS_LABEL[w.status].toLowerCase().includes(query);
+      const timeMatch = `${w.start ?? ''} ${w.end ?? ''}`.toLowerCase().includes(query);
       return idMatch || hashMatch || statusMatch || timeMatch;
     });
   }
-
-  return result.sort((a, b) => a.id - b.id || a.start.localeCompare(b.start));
+  return result.sort((a, b) => a.id - b.id);
 };
 
+/**
+ * An UNSIGNED JSON export of what the dashboard currently shows. It is a
+ * convenience for reports; the evidence is the hash chain and the on-chain
+ * anchors, which anyone can re-verify.
+ */
 export const generateAuditManifest = (state: VaultState) => {
-  const verifiedAt = new Date().toISOString();
+  const tampered = selectTamperedCount(state);
+  const missing = selectMissingCount(state);
   return {
-    vault: 'Sentinel Vault — Tamper-Proof Security Log Vault',
-    version: '1.0.0',
-    exportTimestamp: verifiedAt,
-    standard: 'Deterministic 5-minute Cryptographic Log Intervals',
+    vault: 'Sentinel Vault — Tamper-Evident Security Log Vault',
+    format: 'sentinel-dashboard-export/1',
+    signed: false,
+    note: 'Unsigned dashboard export. Re-verify hashes against hash_chain.json and the on-chain anchors.',
+    exportedAt: new Date().toISOString(),
+    source: state.dataMode === 'live' ? 'live backend (/api/status)' : 'demo data',
+    backendGeneratedAt: state.generatedAt,
+    windowSeconds: state.windowSeconds,
+    chain: state.chain,
     summary: {
-      totalIntervals: state.windows.length,
+      total: state.windows.length,
       intact: selectIntactCount(state),
-      tampered: selectTamperedCount(state),
-      missing: selectMissingCount(state),
-      verificationStatus:
-        selectTamperedCount(state) > 0 || selectMissingCount(state) > 0
-          ? 'INTEGRITY_COMPROMISED'
-          : 'VERIFIED_CLEAN',
+      tampered,
+      missing,
+      pendingAnchor: selectPendingCount(state),
+      verificationStatus: tampered > 0 || missing > 0 ? 'INTEGRITY_COMPROMISED' : 'NO_PROBLEMS_FOUND',
     },
-    intervals: state.windows.map((w) => ({
+    windows: state.windows.map((w) => ({
       windowId: w.id,
-      checkpointId: `VAULT-CKPT-20261027-W${w.id.toString().padStart(2, '0')}`,
-      intervalStartUtc: w.start,
-      intervalEndUtc: w.end,
-      anchoredHash: w.hash,
-      anchoredAtUtc: w.anchoredAt,
+      startUtc: w.start,
+      endUtc: w.end,
       status: w.status,
-      firstDetectedAtUtc: w.detectedAt || null,
+      reason: w.reason,
+      numLines: w.numLines,
+      hashVersion: w.hashVersion,
+      sealedHash: w.sealedHash,
+      recomputedHash: w.recomputedHash,
+      anchoredHash: w.anchoredHash,
+      anchored: w.anchored,
+      merkleBatchId: w.batchId,
+      firstSeenByDashboardUtc: w.detectedAt ?? null,
     })),
     recentEvents: state.events.slice(0, 20),
   };

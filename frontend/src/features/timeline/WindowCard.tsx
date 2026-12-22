@@ -1,10 +1,9 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ShieldCheck, ShieldAlert, HelpCircle } from 'lucide-react';
-import { LogWindow } from '@/types/log';
-import { formatTickTime } from './TimeAxis';
+import { LogWindow, STATUS_LABEL, currentHash } from '@/types/log';
 import { SpiderWebCrack } from '@/features/verification/SpiderWebCrack';
 import { useVaultStore } from '@/store/useVaultStore';
+import { STATUS_CARD_CLASS, StatusBadge, formatTickTime, shortHash } from './statusStyles';
 
 export interface WindowCardProps {
   window: LogWindow;
@@ -41,30 +40,16 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
   const isBeingScanned = isScanning && scanningIndex === logWindow.id;
   const isGlitching = cardGlitchId === logWindow.id;
 
-  const shortHash = useMemo(() => {
-    if (!logWindow.hash) return '--------...';
-    return `${logWindow.hash.slice(0, 8)}...`;
-  }, [logWindow.hash]);
+  const hash = currentHash(logWindow);
 
   const timeRangeLabel = useMemo(() => {
     return `${formatTickTime(logWindow.start)} - ${formatTickTime(logWindow.end)} UTC`;
   }, [logWindow.start, logWindow.end]);
 
-  const ariaLabel = useMemo(() => {
-    return `Window ${formatTickTime(logWindow.start)}-${formatTickTime(logWindow.end)}, ${logWindow.status}`;
-  }, [logWindow.start, logWindow.end, logWindow.status]);
-
-  // Card appearance according to status
-  const cardStatusClasses = useMemo(() => {
-    switch (logWindow.status) {
-      case 'intact':
-        return 'border-emerald-500/30 bg-[#0d1527]/90 text-white shadow-[0_0_15px_rgba(16,185,129,0.12)] hover:border-emerald-400/60 hover:shadow-[0_0_22px_rgba(16,185,129,0.25)]';
-      case 'tampered':
-        return 'border-[#e11d2e] bg-[#e11d2e]/10 text-white shadow-[0_0_22px_rgba(225,29,46,0.35)] hover:border-[#ff3849] hover:shadow-[0_0_30px_rgba(225,29,46,0.5)]';
-      case 'missing':
-        return 'border-2 border-dashed border-neutral-600/70 bg-neutral-900/30 text-neutral-400 hover:border-neutral-400';
-    }
-  }, [logWindow.status]);
+  const ariaLabel = `Window ${logWindow.id}, ${formatTickTime(logWindow.start)} to ${formatTickTime(
+    logWindow.end,
+  )} UTC, ${STATUS_LABEL[logWindow.status]}`;
+  const cardStatusClasses = STATUS_CARD_CLASS[logWindow.status];
 
   return (
     <motion.button
@@ -72,6 +57,7 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
       id={`window-card-${logWindow.id}`}
       layout
       aria-label={ariaLabel}
+      aria-pressed={isSelected}
       onClick={() => onSelect(logWindow.id)}
       onMouseEnter={() => {
         setInternalHover(true);
@@ -113,7 +99,7 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
           aria-hidden="true"
           className="absolute inset-0 rounded-xl p-[2px] pointer-events-none overflow-hidden"
         >
-          <span className="absolute inset-0 bg-gradient-to-r from-[#2f6bff] via-emerald-400 to-[#e11d2e] opacity-80 animate-pulse" />
+          <span className="absolute inset-0 bg-gradient-to-r from-[#2f6bff] via-emerald-400 to-[#e11d2e] opacity-80 motion-safe:animate-pulse" />
         </span>
       )}
 
@@ -121,7 +107,7 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
       {isGlitching && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 z-30 pointer-events-none bg-[#e11d2e]/40 border-2 border-[#e11d2e] animate-pulse"
+          className="absolute inset-0 z-30 pointer-events-none bg-[#e11d2e]/40 border-2 border-[#e11d2e] motion-safe:animate-pulse"
         />
       )}
 
@@ -133,7 +119,7 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
         />
       )}
 
-      {/* Tooltip with full hash start and anchoredAt time */}
+      {/* Tooltip with hash prefix and anchor state */}
       <AnimatePresence>
         {activeHover && (
           <motion.div
@@ -147,26 +133,18 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
               <span className="text-[10px] font-heading uppercase tracking-wider text-vault-muted">
                 Window #{logWindow.id.toString().padStart(2, '0')} Info
               </span>
-              <span
-                className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded ${
-                  logWindow.status === 'tampered'
-                    ? 'bg-[#e11d2e]/20 text-[#e11d2e]'
-                    : logWindow.status === 'intact'
-                      ? 'bg-emerald-500/20 text-emerald-400'
-                      : 'bg-neutral-800 text-neutral-400'
-                }`}
-              >
-                {logWindow.status}
-              </span>
+              <StatusBadge status={logWindow.status} />
             </div>
             <div className="space-y-1 font-mono text-[11px]">
               <div>
-                <span className="text-white/40 block text-[9px] uppercase">Hash Prefix:</span>
-                <span className="text-white break-all">{(logWindow.hash || '----------------').slice(0, 16)}...</span>
+                <span className="text-white/40 block text-[9px] uppercase">Current hash:</span>
+                <span className="text-white break-all">{shortHash(hash, 16)}</span>
               </div>
               <div>
-                <span className="text-white/40 block text-[9px] uppercase">Anchored At:</span>
-                <span className="text-emerald-400">{logWindow.anchoredAt || 'Pending anchor'}</span>
+                <span className="text-white/40 block text-[9px] uppercase">On-chain anchor:</span>
+                <span className={logWindow.anchored ? 'text-emerald-400' : 'text-sky-300'}>
+                  {logWindow.anchored ? `Merkle batch #${logWindow.batchId ?? '?'}` : 'Not anchored yet'}
+                </span>
               </div>
             </div>
             <div className="absolute top-full left-1/2 -translate-x-1/2 -mt-px w-2 h-2 rotate-45 bg-[#070b14] border-r border-b border-white/20" />
@@ -180,21 +158,7 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
           WINDOW #{logWindow.id.toString().padStart(2, '0')}
         </span>
 
-        {/* Status Badge with Lucide Icon */}
-        <div
-          className={`flex items-center space-x-1.5 px-2 py-0.5 rounded-full text-xs font-mono font-medium tracking-wide border ${
-            logWindow.status === 'intact'
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-              : logWindow.status === 'tampered'
-                ? 'border-[#e11d2e]/60 bg-[#e11d2e]/20 text-[#e11d2e] font-bold'
-                : 'border-neutral-600 bg-neutral-800/60 text-neutral-400'
-          }`}
-        >
-          {logWindow.status === 'intact' && <ShieldCheck className="w-3.5 h-3.5" />}
-          {logWindow.status === 'tampered' && <ShieldAlert className="w-3.5 h-3.5" />}
-          {logWindow.status === 'missing' && <HelpCircle className="w-3.5 h-3.5" />}
-          <span className="uppercase text-[10px]">{logWindow.status}</span>
-        </div>
+        <StatusBadge status={logWindow.status} />
       </div>
 
       {/* Card Body: Time Range & Short Hash */}
@@ -207,13 +171,13 @@ const WindowCardComponent: React.FC<WindowCardProps> = ({
         <div className="flex items-center justify-between">
           <span className="text-white/50 text-[11px]">Hash</span>
           <span className="text-[11px] text-white/70 bg-black/30 px-1.5 py-0.5 rounded border border-white/5">
-            {shortHash}
+            {shortHash(hash)}
           </span>
         </div>
 
         {logWindow.detectedAt && logWindow.status === 'tampered' && (
           <div className="mt-1 pt-1.5 border-t border-[#e11d2e]/20 flex items-center justify-between text-[10px] text-[#e11d2e] font-bold">
-            <span>Detected:</span>
+            <span>First seen:</span>
             <span>{new Date(logWindow.detectedAt).toLocaleTimeString()}</span>
           </div>
         )}

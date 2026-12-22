@@ -37,12 +37,18 @@ const firebaseConfig = {
 // Source: Firebase Console → Project Settings → Cloud Messaging → Web Push certificates
 const VAPID_KEY: string = import.meta.env.VITE_FIREBASE_VAPID_KEY as string;
 
-// ── Runtime config guard (dev only) ──────────────────────────────────────────
-if (import.meta.env.DEV && !VAPID_KEY) {
-  console.warn(
-    '[Sentinel Vault] VITE_FIREBASE_VAPID_KEY is not set.\n' +
-    'Push notifications will not work.\n' +
-    'Add it to frontend/.env.local — see frontend/.env.example for reference.'
+/**
+ * True only when every value push notifications need is set. When false the
+ * UI says "Firebase not configured" instead of asking the browser for
+ * notification permission that could never be used.
+ */
+export function isFirebaseConfigured(): boolean {
+  return Boolean(
+    firebaseConfig.apiKey &&
+      firebaseConfig.projectId &&
+      firebaseConfig.messagingSenderId &&
+      firebaseConfig.appId &&
+      VAPID_KEY,
   );
 }
 
@@ -60,6 +66,7 @@ function getFirebaseApp(): FirebaseApp {
 }
 
 function getFirebaseMessaging(): Messaging | null {
+  if (!isFirebaseConfigured()) return null;
   if (messagingInstance) return messagingInstance;
   try {
     const firebaseApp = getFirebaseApp();
@@ -79,6 +86,7 @@ function getFirebaseMessaging(): Messaging | null {
  * Returns the token string on success, or null if denied / unavailable.
  */
 export async function requestNotificationPermission(): Promise<string | null> {
+  if (!isFirebaseConfigured()) return null;
   try {
     if (!('Notification' in window)) {
       console.warn('[Sentinel Vault] Notifications not supported.');
@@ -98,7 +106,6 @@ export async function requestNotificationPermission(): Promise<string | null> {
     let swRegistration: ServiceWorkerRegistration | undefined;
     if ('serviceWorker' in navigator) {
       swRegistration = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
-      console.log('[Sentinel Vault] Service worker registered:', swRegistration.scope);
     }
 
     const token = await getToken(messaging, {
@@ -106,7 +113,6 @@ export async function requestNotificationPermission(): Promise<string | null> {
       serviceWorkerRegistration: swRegistration,
     });
 
-    console.log('[Sentinel Vault] FCM Token obtained (first 20 chars):', token.slice(0, 20) + '…');
     return token;
   } catch (err) {
     console.error('[Sentinel Vault] Failed to get FCM token:', err);
