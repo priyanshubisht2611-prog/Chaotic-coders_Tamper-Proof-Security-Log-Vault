@@ -383,6 +383,32 @@ class TestRpcUrlRedaction:
         error = Exception("404 Client Error: Not Found for url: https://rpc.example.com/v2/KEY123")
         assert "KEY123" not in chain_client.safe_message(error)
 
+    def test_safe_message_scrubs_a_path_only_quote_and_user_info(self, monkeypatch):
+        monkeypatch.setattr(config, "RPC_URL", "https://bob:pw123@rpc.example.com/v2/KEY123?apikey=Q9")
+        error = Exception("HTTPSConnectionPool(host='rpc.example.com'): Max retries exceeded "
+                          "with url: /v2/KEY123?apikey=Q9 (user bob, password pw123)")
+        shown = chain_client.safe_message(error)
+        for secret in ("KEY123", "Q9", "bob", "pw123"):
+            assert secret not in shown
+
+    def test_public_status_never_shows_the_rpc_url_of_a_failed_check(self, client, monkeypatch):
+        """Regression: a 429 from a hosted provider quoted the full RPC URL (with
+        its API key) in chain.reason of the unauthenticated /api/status route."""
+        import requests
+        url = "http://127.0.0.1:9/v2/SECRETPROVIDERKEY123"
+        monkeypatch.setattr(config, "RPC_URL", url)
+
+        class RateLimited:
+            chain_id, address = 31337, "0x" + "1" * 40
+
+            def check_windows(self, hashes):
+                raise requests.HTTPError(f"429 Client Error: Too Many Requests for url: {url}")
+
+        monkeypatch.setattr(chain_client, "get_client", lambda: (RateLimited(), None))
+        body = client.get("/api/status").get_data(as_text=True)
+        assert "Blockchain check failed: 429 Client Error" in body
+        assert "SECRETPROVIDERKEY123" not in body and "/v2/" not in body
+
 
 class TestMalformedSigningKey:
     BAD_KEY = "0xnothex-but-secretish"

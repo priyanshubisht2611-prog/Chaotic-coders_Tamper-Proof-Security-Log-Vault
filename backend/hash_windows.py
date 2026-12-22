@@ -282,7 +282,7 @@ def anchor_new_windows():
     try:
         result = client.anchor_pending(chain_for_anchoring(client.next_window_id()))
     except Exception as e:  # ChainError or a transport error: keep sealing locally
-        return f"not anchored (anchoring failed: {e})"
+        return f"not anchored (anchoring failed: {chain_client.safe_message(e)})"
     anchored = result.get("anchored") or []
     if not anchored:
         return "nothing new to anchor"

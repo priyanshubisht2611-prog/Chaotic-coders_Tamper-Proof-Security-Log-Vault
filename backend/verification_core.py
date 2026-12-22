@@ -336,7 +336,7 @@ def get_report():
     try:
         client, reason = chain_client.get_client()
     except Exception as e:   # get_client() should never raise; stay up if it does
-        client, reason = None, f"Blockchain client error: {e}"
+        client, reason = None, f"Blockchain client error: {chain_client.safe_message(e)}"
     checks = None
     if client is not None:
         try:
@@ -347,7 +347,9 @@ def get_report():
             checks = {int(k): v for k, v in checks.items()}
             chain_info.update(connected=True, chain_id=client.chain_id, address=client.address)
         except Exception as e:  # ChainError or a transport error: fall back to local seals
-            reason = f"Blockchain check failed: {e}"
+            # safe_message: this reason is shown by the public /api/status route,
+            # and transport errors quote the RPC URL (which may hold an API key).
+            reason = f"Blockchain check failed: {chain_client.safe_message(e)}"
             checks = None
 
     windows = []

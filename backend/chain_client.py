@@ -161,12 +161,24 @@ def redact_url(url):
 
 
 def safe_message(error):
-    """str(error) with the configured RPC URL redacted (requests/web3 errors
-    often quote the full request URL)."""
+    """str(error) with the configured RPC URL redacted. requests/web3 errors
+    often quote the full request URL ("... for url: https://host/v2/<key>"),
+    and some quote only its path ("Max retries exceeded with url: /v2/<key>"),
+    so the path, query and user name/password are removed wherever they appear."""
     text = str(error)
     url = str(config.RPC_URL or "")
-    if url:
-        text = text.replace(url.rstrip("/"), redact_url(url))
+    if not url:
+        return text
+    text = text.replace(url.rstrip("/"), redact_url(url))
+    try:
+        parts = urlsplit(url)
+        secrets = [parts.path + ("?" + parts.query if parts.query else ""),
+                   parts.path, parts.query, parts.username, parts.password]
+    except ValueError:
+        return text
+    # Longest first, so "/v2/KEY?x=1" is removed before "/v2/KEY".
+    for secret in sorted({s for s in secrets if s and s.strip("/")}, key=len, reverse=True):
+        text = text.replace(secret, "<redacted>")
     return text
 
 

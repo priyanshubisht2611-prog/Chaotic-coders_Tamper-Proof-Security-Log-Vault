@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import api_auth
 import audit_trail
+import chain_client
 import config
 import state_io
 
@@ -233,7 +234,8 @@ def approve(approval_id, principal, source_ip=None):
             result = {"value": result}
         audit_action = "ACTION_EXECUTED"
     except Exception as e:      # report the failure instead of hiding it
-        result = {"error": f"{type(e).__name__}: {e}"}
+        # safe_message: a chain error may quote the RPC URL (API key in its path).
+        result = {"error": f"{type(e).__name__}: {chain_client.safe_message(e)}"}
         audit_action = "ACTION_FAILED"
     _store_result(record, result)
     _audit(principal, audit_action,

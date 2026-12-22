@@ -163,7 +163,7 @@ def _anchored_tip():
     try:
         batches = client.anchored_batches()
     except Exception as e:  # chain trouble must not block a reset; local ids still count
-        print(f"[live_demo] could not read on-chain batches during reset: {e}")
+        print(f"[live_demo] could not read on-chain batches during reset: {chain_client.safe_message(e)}")
         return 0, None
     if not batches:
         return 0, None
@@ -310,7 +310,7 @@ def anchor(client, reason):
     try:
         result = client.anchor_pending(hash_windows.chain_for_anchoring(client.next_window_id()))
     except Exception as e:      # ChainError or a transport error
-        print(f"  Anchoring FAILED: {e}")
+        print(f"  Anchoring FAILED: {chain_client.safe_message(e)}")
         return False
     anchored = result.get("anchored") or []
     print(f"  Anchored windows {anchored} in batch {result.get('batch_id')} (tx {result.get('tx_hash')})")
